@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: closedloop
+      POSTGRES_USER: closedloop
+      POSTGRES_PASSWORD: ${CLOSEDLOOP_DB_PASSWORD:?set CLOSEDLOOP_DB_PASSWORD in the environment}
+    volumes:
+      - metadata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "closedloop", "-d", "closedloop"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  worker:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CLOSEDLOOP_POSTGRES_DSN: "postgresql://closedloop:${CLOSEDLOOP_DB_PASSWORD}@postgres:5432/closedloop"
+      CLOSEDLOOP_S3_BUCKET: ${CLOSEDLOOP_S3_BUCKET:-}
+      CLOSEDLOOP_S3_ENDPOINT: ${CLOSEDLOOP_S3_ENDPOINT:-}
+      CLOSEDLOOP_S3_PREFIX: ${CLOSEDLOOP_S3_PREFIX:-closedloop}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    volumes:
+      - objects:/runtime
+    restart: unless-stopped
+volumes:
+  metadata:
+  objects:

@@ -67,7 +67,7 @@ class S3Objects:
         prefix = os.environ.get("CLOSEDLOOP_S3_PREFIX", "closedloop").strip("/")
         self.prefix = prefix + "/" if prefix else ""
         self.client = boto3.client(
-            "s3", endpoint_url=os.environ.get("CLOSEDLOOP_S3_ENDPOINT"),
+            "s3", endpoint_url=os.environ.get("CLOSEDLOOP_S3_ENDPOINT") or None,
             config=Config(connect_timeout=5, read_timeout=30,
                           retries={"total_max_attempts": 3}),
         )

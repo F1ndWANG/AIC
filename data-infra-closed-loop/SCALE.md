@@ -95,3 +95,17 @@ python3 -m closedloop test-report RUN_ID
 `python3 -m closedloop.monitor --max-pending 1000 --max-expired 0 --max-quarantined 10`
 输出队列 JSON、记录审计事件、超过阈值时退出码为 1。可接入已有周期调度系统，
 由外部平台负责通知、聚合和告警恢复。数据库连接异常会以非零状态退出。
+
+### 标注分派与容器运行
+
+服务带 `--require-assignments` 时，每一轮 API 投票和复核必须先由 operator 分派：
+
+- POST /v1/annotations/assign：sample_id、revision、voters（至少两名已配置的标注者）、reviewer（独立复核人）。
+- GET /v1/annotations/tasks 和 GET /v1/annotations/review-tasks：分别返回调用者待办（最多 100 条）。
+- 指定投票人全部投票后才能复核。同一轮分派不可修改，变更需创建新修订轮次。可信 CLI 仍保留导入标签能力。
+
+Dockerfile 内含 FFmpeg 和外部存储依赖。Compose 定义 PostgreSQL 持久化数据库与持续 Worker，
+支持 `docker compose up -d --scale worker=4`，以及 `docker compose exec worker python -m closedloop --root /runtime status`。
+启动前配置独立 `CLOSEDLOOP_DB_PASSWORD`（URL 安全字符），可选外部 S3 桶、端点及 SDK 凭证。
+单机共享文件卷适合开发，跨机器需共享对象存储。Compose 当前提供数据库和 Worker，
+API 可单独部署在内部服务网关后。运行环境没有 Docker，容器启动及外部后端仍待联合验证。

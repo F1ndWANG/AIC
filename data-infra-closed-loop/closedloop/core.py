@@ -81,6 +81,12 @@ CREATE TABLE IF NOT EXISTS votes(
     revision INTEGER NOT NULL, voter TEXT NOT NULL, label INTEGER NOT NULL,
     created TEXT NOT NULL, PRIMARY KEY(sample_id,revision,voter)
 );
+CREATE TABLE IF NOT EXISTS annotation_assignments(
+    sample_id TEXT NOT NULL REFERENCES samples(id), revision INTEGER NOT NULL,
+    actor TEXT NOT NULL, role TEXT NOT NULL, created TEXT NOT NULL,
+    PRIMARY KEY(sample_id,revision,actor)
+);
+CREATE INDEX IF NOT EXISTS assignments_actor ON annotation_assignments(actor,role);
 CREATE TABLE IF NOT EXISTS holdout_reports(run_id TEXT PRIMARY KEY REFERENCES runs(id), report_hash TEXT NOT NULL, created TEXT NOT NULL);
 
 """
@@ -255,7 +261,54 @@ class Loop:
             self.audit("annotation_verified", aid)
         return aid
 
-    def vote(self, sample_id, revision, voter, value):
+    def assign_annotation(self, sample_id, revision, voters, reviewer):
+        if type(revision) is not int or revision < 1 or not isinstance(voters, list):
+            raise LoopError("Invalid annotation round")
+        if not all(isinstance(v, str) and v.strip() for v in voters + [reviewer]):
+            raise LoopError("Invalid annotation identity")
+        if len(voters) < 2 or len(set(voters)) != len(voters) or reviewer in voters:
+            raise LoopError("At least two distinct voters and an independent reviewer required")
+        assignments = {(v, "annotator") for v in voters} | {(reviewer, "reviewer")}
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.row("samples", sample_id)["status"] != "READY":
+                raise LoopError("Sample not ready")
+            existing = self.db.execute(
+                "SELECT actor,role FROM annotation_assignments WHERE sample_id=? AND revision=?",
+                (sample_id, revision)).fetchall()
+            if existing:
+                if {(r["actor"], r["role"]) for r in existing} != assignments:
+                    raise LoopError("Assignments already frozen")
+                return
+            for table in ("votes", "annotations"):
+                if self.db.execute("SELECT 1 FROM " + table + " WHERE sample_id=? AND revision=?",
+                                   (sample_id, revision)).fetchone():
+                    raise LoopError("Cannot assign an annotation round already started")
+            for actor, role in sorted(assignments):
+                self.db.execute("INSERT INTO annotation_assignments VALUES(?,?,?,?,?)",
+                                (sample_id, revision, actor, role, now()))
+            self.audit("annotation_assigned", sample_id, {"revision": revision,
+                       "voters": voters, "reviewer": reviewer})
+
+    def annotation_tasks(self, actor, role):
+        rows = self.db.execute(
+            "SELECT a.sample_id,a.revision,a.created FROM annotation_assignments a "
+            "WHERE a.actor=? AND a.role=? AND NOT EXISTS "
+            "(SELECT 1 FROM annotations n WHERE n.sample_id=a.sample_id AND n.revision=a.revision) "
+            "AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.sample_id=a.sample_id "
+            "AND v.revision=a.revision AND v.voter=a.actor) "
+            "ORDER BY a.created,a.sample_id LIMIT 100", (actor, role))
+        return [dict(row) for row in rows]
+
+    def check_assignment(self, sample_id, revision, actor, role, required):
+        rows = self.db.execute(
+            "SELECT actor,role FROM annotation_assignments WHERE sample_id=? AND revision=?",
+            (sample_id, revision)).fetchall()
+        if (required or rows) and (actor, role) not in {(r["actor"], r["role"]) for r in rows}:
+            raise LoopError("Annotation round is not assigned to this identity")
+        return rows
+
+    def vote(self, sample_id, revision, voter, value, require_assignment=False):
         label(value)
         if type(revision) is not int or revision < 1 or not voter.strip():
             raise LoopError("需要正整数修订号和投票人")
@@ -264,6 +317,7 @@ class Loop:
             self.db.execute("BEGIN IMMEDIATE")
             if self.row("samples", sample_id)["status"] != "READY":
                 raise LoopError("样本尚未通过质检")
+            self.check_assignment(sample_id, revision, voter, "annotator", require_assignment)
             old = self.db.execute(
                 "SELECT label FROM votes WHERE sample_id=? AND revision=? AND voter=?",
                 (sample_id, revision, voter),
@@ -279,15 +333,19 @@ class Loop:
                             (sample_id, revision, voter, value, now()))
             self.audit("annotation_vote", sample_id, {"revision": revision, "voter": voter})
 
-    def review(self, sample_id, revision, reviewer, arbitration=None, reason=None):
+    def review(self, sample_id, revision, reviewer, arbitration=None, reason=None, require_assignment=False):
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            assignments = self.check_assignment(sample_id, revision, reviewer, "reviewer", require_assignment)
             votes = self.db.execute(
                 "SELECT voter,label FROM votes WHERE sample_id=? AND revision=? ORDER BY voter",
                 (sample_id, revision),
             ).fetchall()
             if len(votes) < 2 or not reviewer.strip() or reviewer in {v["voter"] for v in votes}:
                 raise LoopError("需要至少两名投票人和独立复核人")
+            expected = {r["actor"] for r in assignments if r["role"] == "annotator"}
+            if expected and expected != {v["voter"] for v in votes}:
+                raise LoopError("Assigned votes are incomplete")
             labels = {v["label"] for v in votes}
             if len(labels) == 1:
                 if arbitration is not None:
