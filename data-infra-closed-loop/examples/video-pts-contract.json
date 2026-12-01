@@ -1,0 +1,11 @@
+{
+  "schema": "video_pts_first_900_packets_v1",
+  "producer": "closedloop.video.timing_features/v1",
+  "require_media": true,
+  "features": [
+    {"name": "median_fps", "unit": "Hz", "min": 0.01},
+    {"name": "relative_gap_mad", "min": 0},
+    {"name": "long_gap_fraction", "min": 0, "max": 1},
+    {"name": "non_positive_gap_fraction", "min": 0, "max": 1}
+  ]
+}

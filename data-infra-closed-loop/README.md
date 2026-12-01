@@ -52,7 +52,7 @@ python3 -m closedloop.worker --root runtime/demo
 python3 -m closedloop.workflow --root runtime/demo serve
 ```
 
-工作台支持运维概览、待标注样本、标注分派、迭代提交与审批、灰度报告、标注与复核证据查看。原件预览限制 32 MiB。业务类别 0/1/2 的含义由实际项目定义。
+工作台支持运维概览、隔离与质检定位、数据契约查询、待标注样本、标注分派、迭代提交与审批、灰度报告、标注与复核证据查看。原件预览限制 32 MiB。业务类别 0/1/2 的含义由实际项目定义。
 
 ## 容器化部署
 
@@ -66,19 +66,30 @@ PostgreSQL、API（Gunicorn）、协调器、质量 Worker 和监控共享同一
 
 ## 用自己的数据建立首个版本
 
-准备 JSONL（每个事件 ID 全局唯一，group_id 为原内容的同源分组）：
+首先确定处理代码对应的**版本化特征契约**。示例契约描述四项基本时序统计，并非已训练的流畅度模型或通用业务阈值。
+
+```bash
+python3 -m closedloop --root runtime/business contract-register examples/fluency-features-contract.json
+python3 -m closedloop --root runtime/business contract-register examples/video-pts-contract.json
+# 生产接入建议在所有服务设置；旧数据兼容模式默认关闭
+export CLOSEDLOOP_REQUIRE_CONTRACT=1 CLOSEDLOOP_REQUIRE_POLICY=1
+```
+
+每个版本名固定处理来源、特征语义/单位/顺序、维度与质量规则，改变规则必须使用新版本。已接入的无契约历史数据不可被直接重新解释为已认证数据。准备 JSONL（每个事件 ID 全局唯一，group_id 为原内容的同源分组）：
 
 ```json
 {"event_id":"item-001","source":"device-a","group_id":"origin-001","event_time":"2026-12-01T00:00:00Z","feature_schema":"fluency_features_v1","usage":"train_eval","features":[30.0,0.02,0.01,0.0]}
 ```
 
 ```bash
-python3 -m closedloop --root runtime/business import-jsonl batch-001 events.jsonl --batch-size 100
+python3 -m closedloop --root runtime/business import-jsonl batch-001 runtime/input/events.jsonl --batch-size 100
 python3 -m closedloop --root runtime/business work --limit 100
-python3 -m closedloop --root runtime/business ingest-video clip.mp4 --event-id vid-001 --source device-a --group-id origin-video-001 --event-time 2026-12-01T00:00:00Z --usage train_eval --fingerprint
+python3 -m closedloop --root runtime/business ingest-video runtime/input/clip.mp4 --event-id vid-001 --source device-a --group-id origin-video-001 --event-time 2026-12-01T00:00:00Z --usage train_eval --fingerprint
+python3 -m closedloop --root runtime/business work --limit 100
+python3 -m closedloop --root runtime/business quality-report SAMPLE_ID
 ```
 
-视频接入保存原件，以 FFprobe 提取基本时间戳特征，FFmpeg 可选抽帧指纹。该处理协议与自定义 features 必须保持一致，不能假定所有视频时间戳特征都能区分真实观感卡顿。同源视频分片、转码版本应统一 group_id。
+视频接入保存原件，以 FFprobe 提取基本时间戳特征，FFmpeg 可选抽帧指纹。相关契约还会校验原件摘要。该处理协议与自定义 features 必须保持一致，不能假定所有视频时间戳特征都能区分真实观感卡顿。同源视频分片、转码版本应统一 group_id。两种示例契约是独立版本，不能混在同一训练发布中。实际业务数据与导出物统一存放在被 Git/Docker 忽略的 `runtime/` 下，不上传客户视频、真实业务标注或服务凭证。
 
 通过工作台完成投票复核，或由可信操作员导入经复核的真实标签：
 
@@ -130,17 +141,17 @@ python3 -m closedloop.monitor --root runtime/business --watch
 本地备份与恢复：
 
 ```bash
-python3 -m closedloop.maintenance --root runtime/business backup backup-001
-python3 -m closedloop.maintenance restore backup-001 restored-001
+python3 -m closedloop.maintenance --root runtime/business backup runtime/backup-001
+python3 -m closedloop.maintenance restore runtime/backup-001 runtime/restored-001
 ```
 
 跨后端逻辑快照（SQLite/PostgreSQL、文件/S3 可组合）：
 
 ```bash
 # 在源环境执行；必须是专用数据库，目标快照目录不存在
-python3 -m closedloop.snapshot --root runtime/business export snapshot-001
+python3 -m closedloop.snapshot --root runtime/business export runtime/snapshot-001
 # 切换连接设置至隔离的新空数据库与独立对象前缀（或未配置外部连接的本地环境）
-python3 -m closedloop.snapshot --root runtime/restored restore snapshot-001
+python3 -m closedloop.snapshot --root runtime/restored restore runtime/snapshot-001
 python3 -m closedloop.maintenance --root runtime/restored integrity
 ```
 
@@ -149,6 +160,7 @@ python3 -m closedloop.maintenance --root runtime/restored integrity
 ## 工程资料
 
 - [RESEARCH.md](RESEARCH.md) — 初始调研与论文、技术文档。
+- [IMPLEMENTATION_MAP.md](IMPLEMENTATION_MAP.md) — 按调研逐项核对已实现、验收与尚需环境接入的功能。
 - [SCALE.md](SCALE.md) — 接口、规模化架构和部署策略。
 - [VALIDATION.md](VALIDATION.md) — 已执行测试与待外部验收项。
 - [ops/prometheus-alerts.yaml](ops/prometheus-alerts.yaml) — 队列监控规则。

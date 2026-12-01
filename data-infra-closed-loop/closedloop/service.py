@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from wsgiref.simple_server import make_server
 
 from .core import Loop, LoopError
-from . import workflow, annotation_view
+from . import workflow, annotation_view, contracts
 from .monitor import inspect as monitor_queue
 from .canary import finish as finish_canary, promote as promote_canary, cancel as cancel_canary
 
@@ -107,6 +107,10 @@ def create_app(root, tokens, identities=None, require_assignments=False):
         ("POST", "/v1/experiments/promote"): ("operator", lambda loop, body: {"deployment_id": promote_canary(loop, body["experiment_id"])}),
         ("POST", "/v1/experiments/cancel"): ("operator", lambda loop, body: cancel_canary(loop, body["experiment_id"])),
         ("POST", "/v1/samples"): ("operator", samples),
+        ("POST", "/v1/contracts/register"): ("operator", lambda loop, body: contracts.register(loop,body)),
+        ("POST", "/v1/contracts/get"): ("operator", lambda loop, body: contracts.get(loop,body["schema"])),
+        ("POST", "/v1/quality/sample"): ("operator", lambda loop, body: contracts.history(loop,body["sample_id"])),
+        ("GET", "/v1/quality/quarantine"): ("operator", lambda loop, body: contracts.quarantined(loop)),
         ("POST", "/v1/data/policy"): ("operator", lambda loop, body: loop.policy(body["sample_id"])),
         ("POST", "/v1/data/restrict"): ("operator", lambda loop, body: loop.restrict(loop.row("samples", body["sample_id"])["id"], body["usage"], body["reason"], body.get("expires_at"))),
         ("POST", "/v1/reports/holdout"): ("auditor", lambda loop, body: loop.test_report(body["run_id"])),

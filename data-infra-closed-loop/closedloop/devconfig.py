@@ -23,6 +23,7 @@ def create(path):
         "CLOSEDLOOP_S3_ENDPOINT": "",
         "CLOSEDLOOP_S3_PREFIX": "closedloop",
         "CLOSEDLOOP_REQUIRE_POLICY": "0",
+        "CLOSEDLOOP_REQUIRE_CONTRACT": "0",
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

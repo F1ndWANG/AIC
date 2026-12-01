@@ -1,0 +1,11 @@
+{
+  "schema": "fluency_features_v1",
+  "producer": "illustrative_fluency_extractor/v1",
+  "features": [
+    {"name": "median_fps", "unit": "Hz", "min": 0.01},
+    {"name": "relative_gap_mad", "min": 0},
+    {"name": "long_gap_fraction", "min": 0, "max": 1},
+    {"name": "non_positive_gap_fraction", "min": 0, "max": 1}
+  ],
+  "required_fields": ["usage"]
+}

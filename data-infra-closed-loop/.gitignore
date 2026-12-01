@@ -1,4 +1,7 @@
 runtime/
+backup-*/
+snapshot-*/
+restored-*/
 __pycache__/
 *.pyc
 .DS_Store

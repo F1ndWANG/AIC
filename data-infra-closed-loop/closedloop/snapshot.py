@@ -16,7 +16,7 @@ from .maintenance import HASH, copy_file, hash_file, integrity, referenced
 
 # Topological order of table dependencies. Schema version markers are rebuilt by Loop.
 TABLES = (
-    "events", "imports", "samples", "jobs", "annotations", "sample_policies",
+    "events", "imports", "feature_contracts", "samples", "jobs", "quality_checks", "annotations", "sample_policies",
     "votes", "vote_metadata", "annotation_exclusions", "annotation_assignments",
     "releases", "release_members", "split_groups", "runs", "evaluations",
     "deployments", "active", "predictions", "feedback", "batches", "iterations",

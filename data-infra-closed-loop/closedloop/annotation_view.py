@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from .core import LoopError, features
+from . import contracts
 
 PREVIEW_LIMIT = 32 * 1024 * 1024
 
@@ -31,6 +32,10 @@ def detail(loop, body, actor, role):
         "label_options": [0, 1, 2, None],
         "guideline": "The project-specific label definition must be supplied by the project operator. null means cannot determine.",
     }
+    contract=contracts.get(loop,result["feature_schema"],False)
+    if contract:
+        result["feature_definitions"]=[dict(name=f["name"],unit=f["unit"]) for f in contract["definition"]["features"]]
+        result["quality_warnings"]=contracts.evidence(loop,sample["id"],contract)["warnings"]
     exclusion = loop.db.execute("SELECT reason FROM annotation_exclusions WHERE sample_id=? AND revision=?",
                                 (sample["id"], body["revision"])).fetchone()
     final = loop.db.execute("SELECT label FROM annotations WHERE sample_id=? AND revision=?",

@@ -1,4 +1,7 @@
 runtime/
+backup-*/
+snapshot-*/
+restored-*/
 .git/
 __pycache__/
 **/__pycache__/

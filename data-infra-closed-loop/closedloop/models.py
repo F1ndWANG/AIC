@@ -35,6 +35,9 @@ def export_dataset(loop, release_id, split, destination):
     report = {"release_id": release_id, "manifest_hash": loop.row("releases", release_id)["manifest_hash"],
               "feature_schema": loop.release_feature_schema(release_id), "split": split,
               "count": count, "sha256": sha.hexdigest()}
+    quality=loop.manifest_root(release_id).get("quality")
+    if quality:
+        report["feature_contract_sha256"]=quality["contract_sha256"]
     with loop.transaction():
         loop.audit("dataset_exported", release_id, report)
     return report

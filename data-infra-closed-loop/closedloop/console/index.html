@@ -28,6 +28,22 @@
   <div id="metrics" class="metrics"></div>
   <div class="columns">
     <section class="card">
+      <h2>质量隔离与问题定位</h2>
+      <p id="quality-summary" class="muted small"></p>
+      <div class="table-wrap"><table><thead><tr><th>样本</th><th>来源</th><th>失败原因</th><th></th></tr></thead><tbody id="quarantine"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>数据契约 / 质检记录</h2>
+      <form id="quality-form">
+        <label>查询对象<select id="quality-kind"><option value="sample">样本 ID（最近 20 次质检）</option><option value="contract">特征契约版本名</option></select></label>
+        <label>样本或契约标识<input id="quality-id" required></label>
+        <button class="primary" type="submit">查询证据</button>
+      </form>
+      <pre id="quality-json" hidden></pre>
+    </section>
+  </div>
+  <div class="columns">
+    <section class="card">
       <h2>闭环编排</h2>
       <div class="table-wrap"><table><thead><tr><th>迭代 ID</th><th>阶段</th><th>状态</th><th></th></tr></thead><tbody id="workflows"></tbody></table></div>
       <div id="workflow-detail" hidden>
@@ -95,6 +111,7 @@
       <h2>样本证据</h2>
       <p id="sample-summary" class="muted"></p>
       <div id="sample-features" class="features"></div>
+      <p id="sample-warnings" class="small muted" hidden></p>
       <button id="load-media" hidden>加载原始视频（最多 32 MiB）</button>
       <video id="preview" controls playsinline hidden></video>
       <p class="small muted">标签 0/1/2 的业务定义由项目管理员提供。依据确认的任务规范判断；无法确定时请选择无法判断并填原因。</p>

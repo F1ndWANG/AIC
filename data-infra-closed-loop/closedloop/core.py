@@ -148,6 +148,13 @@ CREATE TABLE IF NOT EXISTS workflows(
 );
 CREATE INDEX IF NOT EXISTS workflows_schedule ON workflows(state,next_at,lease_until);
 CREATE TABLE IF NOT EXISTS holdout_reports(run_id TEXT PRIMARY KEY REFERENCES runs(id), report_hash TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS feature_contracts(name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, definition TEXT NOT NULL, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS sample_policies_schema ON sample_policies(feature_schema);
+CREATE TABLE IF NOT EXISTS quality_checks(
+    sample_id TEXT NOT NULL REFERENCES samples(id), attempt INTEGER NOT NULL, contract_sha256 TEXT,
+    outcome TEXT NOT NULL, report_sha256 TEXT NOT NULL, report TEXT NOT NULL, created TEXT NOT NULL,
+    PRIMARY KEY(sample_id,attempt)
+);
 
 """
 
@@ -266,6 +273,7 @@ class Loop:
 
     def save_prepared(self, prepared):
         """Register prepared immutable objects inside the caller's write transaction."""
+        from .contracts import require_registration
         ids = []
         for item in prepared:
             sid = item["sid"]
@@ -274,6 +282,7 @@ class Loop:
                 if old["digest"] != item["digest"]:
                     raise LoopError("event_id 已存在且内容不同")
             else:
+                require_registration(self,item["feature_schema"])
                 self.db.execute("INSERT INTO events VALUES(?,?,?,?)", (item["event_id"], item["digest"], item["raw"], now()))
                 self.db.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?)",
                                 (sid, item["event_id"], item["source"], item["group_id"], item["object_hash"],
@@ -351,26 +360,26 @@ class Loop:
             return dict(row, token=token, lease_until=deadline, attempts=row["attempts"] + 1)
 
     def complete(self, job):
+        from . import contracts
         sample = self.row("samples", job["sample_id"])
-        status, error = "READY", None
-        try:
-            features(self.get(sample["object_hash"])["features"])
-        except (LoopError, KeyError) as exc:
-            status, error = "QUARANTINED", str(exc)
+        report = contracts.inspect(self,sample)
+        status = report["outcome"]
+        error = encode(report["errors"]) if report["errors"] else None
         with self.transaction(queue=True):
-            cursor = self.db.execute("UPDATE jobs SET state=?,error=?,lease_until=NULL WHERE id=? AND state='RUNNING' AND token=? AND lease_until>?",
+            cursor = self.db.execute("UPDATE jobs SET state=?,error=?,lease_until=NULL WHERE id=? AND state='RUNNING' AND token=? AND attempts=? AND lease_until>?",
                                      ("SUCCEEDED" if status == "READY" else status, error,
-                                      job["id"], job["token"], time.time()))
+                                      job["id"], job["token"], job["attempts"], time.time()))
             if cursor.rowcount != 1:
                 raise LoopError("租约失效，禁止旧 Worker 提交")
+            evidence = contracts.record(self,job,report)
             self.db.execute("UPDATE samples SET status=?,error=? WHERE id=?", (status, error, sample["id"]))
-            self.audit("quality", sample["id"], {"status": status, "error": error})
+            self.audit("quality", sample["id"], {"status": status, "error": error,"quality_report_sha256":evidence})
         return status
 
-    def work(self, limit=None):
+    def work(self, limit=None, lease_seconds=60):
         counts = {}
         while limit is None or sum(counts.values()) < limit:
-            job = self.claim()
+            job = self.claim(lease_seconds)
             if job is None:
                 return counts
             state = self.complete(job)
@@ -553,6 +562,7 @@ class Loop:
 
     def publish(self, release_id, members, shard_size=1000):
         """Prepare a sorted manifest in a disk spool, then atomically publish its references."""
+        from . import contracts
         if not isinstance(release_id, str) or not release_id.strip() or type(shard_size) is not int or not 1 <= shard_size <= 10000:
             raise LoopError("Invalid release ID or shard size")
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -564,6 +574,8 @@ class Loop:
                 CREATE TABLE keys(kind TEXT NOT NULL, value TEXT NOT NULL, split TEXT NOT NULL, PRIMARY KEY(kind,value));
                 """)
                 count, dimension, schema = 0, None, None
+                contract = None
+                warnings = 0
                 split_counts = {"train": 0, "validation": 0, "test": 0}
                 with spool:
                     for member in members:
@@ -577,6 +589,7 @@ class Loop:
                         vector = features(self.get(sample["object_hash"])["features"])
                         if dimension is None:
                             dimension, schema = len(vector), policy["feature_schema"]
+                            contract = contracts.get(self,schema,False)
                         if len(vector) != dimension or policy["feature_schema"] != schema:
                             raise LoopError("Feature dimensions or schemas cannot be mixed")
                         if member.get("annotation_revision_id") is not None:
@@ -607,6 +620,10 @@ class Loop:
                                   "group_id": sample["group_id"], "source": sample["source"],
                                   "annotation_revision_id": annotation["id"], "label": annotation["label"],
                                   "dimension": dimension, "feature_schema": schema, "media_sha256": media}
+                        if contract:
+                            evidence=contracts.evidence(self,sid,contract)
+                            frozen.update(quality_attempt=evidence["attempt"],quality_report_sha256=evidence["report_sha256"])
+                            warnings += int(bool(evidence["warnings"]))
                         try:
                             spool.execute("INSERT INTO members VALUES(?,?,?)", (sid, encode(frozen), split))
                         except sqlite3.IntegrityError as exc:
@@ -631,6 +648,8 @@ class Loop:
                     manifest = {"schema_version": 3, "task": "three_class_numeric_features",
                                 "feature_schema": schema, "dimension": dimension, "member_count": count,
                                 "split_counts": split_counts, "shards": shards}
+                if contract:
+                    manifest["quality"]=dict(contract_sha256=contract["sha256"],checked_samples=count,warning_samples=warnings)
                 key = self.put(manifest)
                 with self.transaction():
                     old = self.db.execute("SELECT manifest_hash FROM releases WHERE id=?", (release_id,)).fetchone()
@@ -716,8 +735,15 @@ class Loop:
         return manifest
 
     def iter_dataset(self, release_id, split=None):
-        for member in self.iter_members(release_id, split):
+        from . import contracts
+        manifest = self.manifest_root(release_id)
+        contract = contracts.release_contract(self,manifest)
+        for member in self._members(manifest):
+            if split is not None and member["split"]!=split:
+                continue
             self.check_policy(member["sample_id"], "train" if member["split"] == "train" else "eval")
+            if contract:
+                contracts.member_evidence(self,member,contract)
             yield dict(member, features=features(self.get(member["object_hash"])["features"]))
 
     def dataset(self, release_id):
@@ -1080,7 +1106,7 @@ class Loop:
                 "input_sample": self.row("samples", prediction["sample_id"])}
 
     def status(self):
-        tables = ("events", "imports", "samples", "annotations", "releases", "runs", "evaluations", "deployments", "predictions", "feedback", "batches", "iterations", "experiments", "workflows", "audit")
+        tables = ("events", "imports", "samples", "annotations", "releases", "runs", "evaluations", "deployments", "predictions", "feedback", "batches", "iterations", "experiments", "workflows", "feature_contracts", "quality_checks", "audit")
         counts = {t: self.db.execute("SELECT COUNT(*) AS n FROM " + t).fetchone()["n"] for t in tables}
         counts["jobs"] = {r["state"]: r["n"] for r in self.db.execute("SELECT state,COUNT(*) n FROM jobs GROUP BY state")}
         counts["active_deployment"] = self.active()

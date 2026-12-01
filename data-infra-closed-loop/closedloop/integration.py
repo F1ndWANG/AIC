@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from . import maintenance, snapshot, workflow
+from . import contracts, maintenance, snapshot, workflow
 from .acceptance import verify
 from .core import Loop, LoopError, now
 from .video import ingest_video, near_duplicates
@@ -76,6 +76,10 @@ def media_case(loop, folder):
     video = Path(folder)/"fixture.mp4"
     subprocess.run(["ffmpeg","-nostdin","-v","error","-f","lavfi","-i","testsrc2=size=96x64:rate=12",
                     "-t","4","-c:v","mpeg4","-pix_fmt","yuv420p",str(video)],check=True,timeout=60)
+    contract=contracts.register(loop,{"schema":"video_pts_first_900_packets_v1","producer":"closedloop.video.timing_features/v1",
+        "require_media":True,"features":[{"name":"median_fps","unit":"Hz","min":0.01},
+        {"name":"relative_gap_mad","min":0},{"name":"long_gap_fraction","min":0,"max":1},
+        {"name":"non_positive_gap_fraction","min":0,"max":1}]})
     one = ingest_video(loop,video,"integration-video-1","synthetic","video-1",now(),True,usage="train_eval")
     two = ingest_video(loop,video,"integration-video-2","synthetic","video-2",now(),True,usage="train_eval")
     loop.work()
@@ -85,13 +89,40 @@ def media_case(loop, folder):
     for sid in (one,two):
         loop.annotate(sid,1,2,"synthetic","reviewer")
     loop.publish("integration-video", [{"sample_id":one,"split":"train"}])
+    require(loop.manifest_root("integration-video")["quality"]["contract_sha256"]==contract["sha256"],"Video quality evidence was not pinned")
     try:
         loop.publish("integration-video-conflict",[{"sample_id":two,"split":"test"}])
     except LoopError:
         pass
     else:
         raise LoopError("Same video crossed the train/test boundary")
-    return {"decoded_video_samples":2,"duplicate_found":True,"split_protected":True}
+    return {"decoded_video_samples":2,"duplicate_found":True,"split_protected":True,"media_contract_verified":True}
+
+
+def contract_case(loop):
+    contract=contracts.register(loop,{"schema":"integration_contract_v1","producer":"synthetic_fixture",
+         "features":[{"name":"measurement","min":0,"max":10},{"name":"signal","min":0,"max":1,"on_violation":"warning"}],
+         "required_fields":["device_family"]})
+    with patch.dict(os.environ,{"CLOSEDLOOP_REQUIRE_CONTRACT":"1"}):
+        common={"source":"fixture","event_time":now(),"feature_schema":contract["schema"],"device_family":"synthetic"}
+        valid=loop.ingest(dict(common,event_id="contract-pass",group_id="contract-pass",features=[5.5,1.5]))
+        invalid=loop.ingest(dict(common,event_id="contract-fail",group_id="contract-fail",features=[-5.5,.5]))
+        try:
+            loop.ingest(dict(common,event_id="contract-unknown",group_id="contract-unknown",feature_schema="unregistered",features=[1]))
+        except LoopError:
+            pass
+        else:
+            raise LoopError("Strict ingestion accepted an unknown contract")
+    result=loop.work()
+    require(result=={"READY":1,"QUARANTINED":1},"Contract outcomes do not match fixture")
+    passed=contracts.history(loop,valid)["checks"][0]
+    failed=contracts.history(loop,invalid)["checks"][0]
+    require(passed["warnings"]==[{"code":"out_of_range","field":"signal"}] and failed["errors"]==[{"code":"out_of_range","field":"measurement"}],"Quality reasons differ")
+    loop.annotate(valid,1,1,"fixture","reviewer")
+    loop.publish("integration-quality-release",[{"sample_id":valid,"split":"train"}])
+    manifest=loop.manifest_root("integration-quality-release")
+    require(manifest["quality"]["warning_samples"]==1 and manifest["members"][0]["quality_report_sha256"]==passed["report_sha256"],"Release quality binding failed")
+    return {"strict_ingress_verified":True,"warning_sample_ready":True,"invalid_sample_quarantined":True,"release_quality_pinned":True}
 
 
 def remote_contract():
@@ -124,12 +155,17 @@ def snapshot_case(loop, folder, environment):
     abandoned = loop.claim(lease_seconds=1800)
     require(abandoned and abandoned["sample_id"]==sid,"Snapshot fixture did not acquire lease")
     expected = {key:loop.lineage(key) for key in ("request-0","integration-request-0")}
+    expected_contract=contracts.get(loop,"integration_contract_v1")
+    expected_quality=loop.manifest_root("integration-quality-release")
     active = loop.active()
     report = snapshot.export_snapshot(loop,root/"source-snapshot")
 
     def check(target):
         require(target.active()==active,"Restored active deployment differs")
         require(all(target.lineage(key)==value for key,value in expected.items()),"Restored lineage differs")
+        require(contracts.get(target,"integration_contract_v1")==expected_contract and
+                target.manifest_root("integration-quality-release")==expected_quality,"Restored contract or quality evidence differs")
+        list(target.iter_dataset("integration-quality-release","train"))
         require(target.row("jobs",abandoned["id"])["state"]=="RUNNING","Missing unfinished work")
 
     def resume(target):
@@ -160,6 +196,7 @@ def snapshot_case(loop, folder, environment):
     result={"exported_files":report["files"],"exported_bytes":report["bytes"],
             "metadata_tables":restored["metadata_tables"],"local_restore_verified":True,
             "lineage_verified":True,"lease_recovery_verified":True,
+            "quality_evidence_preserved":True,
             "media_objects":report["media"]}
     if environment:
         with patch.dict(os.environ,environment):
@@ -214,6 +251,7 @@ def main():
         loop=Loop(root)
         try:
             result["orchestration"]=orchestration(loop)
+            result["data_contract"]=contract_case(loop)
             if not args.skip_video:
                 result["media"]=media_case(loop,temporary)
             result["snapshot"]=snapshot_case(loop,temporary,environment)

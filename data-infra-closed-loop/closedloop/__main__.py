@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from .core import Loop, LoopError
 from .demo import run
-from . import canary, models
+from . import canary, models, contracts
 from .bulk import import_jsonl
 from .drift import report as drift_report
 from .video import ingest_video, near_duplicates
@@ -19,6 +19,13 @@ def main():
         sub.add_parser(name)
     p = sub.add_parser("work")
     p.add_argument("--limit", type=int)
+    p.add_argument("--lease-seconds",type=float,default=300)
+    p = sub.add_parser("contract-register")
+    p.add_argument("definition",help="Versioned feature contract JSON")
+    p = sub.add_parser("contract")
+    p.add_argument("schema")
+    p = sub.add_parser("quality-report")
+    p.add_argument("sample_id")
     p = sub.add_parser("ingest"); p.add_argument("file", help="JSONL 事件文件")
     p = sub.add_parser("import-jsonl")
     p.add_argument("import_id")
@@ -105,7 +112,10 @@ def main():
         elif c == "work":
             if args.limit is not None and args.limit < 1:
                 raise LoopError("--limit 必须为正整数")
-            result = loop.work(args.limit)
+            result = loop.work(args.limit,args.lease_seconds)
+        elif c == "contract-register": result = contracts.register(loop,json.loads(Path(args.definition).read_text(encoding="utf-8")))
+        elif c == "contract": result = contracts.get(loop,args.schema)
+        elif c == "quality-report": result = contracts.history(loop,args.sample_id)
         elif c == "ingest":
             result = []
             with Path(args.file).open(encoding="utf-8") as stream:

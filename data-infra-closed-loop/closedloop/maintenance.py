@@ -7,7 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from .core import Loop, LoopError, now
+from .core import Loop, LoopError, digest, now
 
 HASH = re.compile(r"^[0-9a-f]{64}$")
 BACKUP_FILE = re.compile(r"^(metadata\.sqlite|(objects|media)/[0-9a-f]{64})$")
@@ -53,8 +53,13 @@ def hash_file(path):
 
 def verify_media(loop, key):
     if loop.remote_objects:
-        response = loop.remote_objects.client.get_object(
-            Bucket=loop.remote_objects.bucket, Key=loop.remote_objects.prefix+"media/"+key)
+        try:
+            response = loop.remote_objects.client.get_object(
+                Bucket=loop.remote_objects.bucket, Key=loop.remote_objects.prefix+"media/"+key)
+        except loop.remote_objects.error as exc:
+            if exc.response["Error"]["Code"] in ("NoSuchKey","404","NotFound"):
+                raise LoopError("Referenced media is missing") from exc
+            raise
         sha = hashlib.sha256()
         stream = response["Body"]
         try:
@@ -70,6 +75,7 @@ def verify_media(loop, key):
 
 
 def integrity(loop):
+    from . import contracts
     objects, media, issues = referenced(loop.db, loop.get)
     for key in sorted(objects):
         try:
@@ -89,17 +95,43 @@ def integrity(loop):
                                       "(s.status='READY' AND j.state!='SUCCEEDED') OR "
                                       "(s.status='QUARANTINED' AND j.state!='QUARANTINED') OR "
                                       "(s.status='PENDING' AND j.state NOT IN ('PENDING','RUNNING'))",
+        "missing_contract_evidence": "SELECT COUNT(*) AS n FROM samples s JOIN jobs j ON j.sample_id=s.id "
+                                     "JOIN sample_policies p ON p.sample_id=s.id JOIN feature_contracts c ON c.name=p.feature_schema "
+                                     "LEFT JOIN quality_checks q ON q.sample_id=s.id AND q.attempt=j.attempts "
+                                     "WHERE j.state IN ('SUCCEEDED','QUARANTINED') AND (q.sample_id IS NULL OR "
+                                     "q.contract_sha256 IS NULL OR q.contract_sha256!=c.sha256 OR q.outcome!=s.status)",
     }.items():
         differences[name] = loop.db.execute(query).fetchone()["n"]
+    for row in loop.db.execute("SELECT id,digest,payload FROM events"):
+        if digest(row["payload"].encode())!=row["digest"]:
+            issues.append({"event":row["id"],"reason":"event_digest_mismatch"})
+    for row in loop.db.execute("SELECT name FROM feature_contracts"):
+        try:
+            contracts.get(loop,row["name"])
+        except Exception as exc:
+            issues.append({"contract":row["name"],"reason":type(exc).__name__})
+    for row in loop.db.execute("SELECT * FROM quality_checks"):
+        try:
+            contracts.read_report(row)
+        except Exception as exc:
+            issues.append({"sample":row["sample_id"],"quality_attempt":row["attempt"],"reason":type(exc).__name__})
     for release in loop.db.execute("SELECT id FROM releases").fetchall():
         try:
             count = 0
-            for member in loop.iter_members(release["id"]):
+            warning_samples = 0
+            manifest=loop.manifest_root(release["id"])
+            contract=contracts.release_contract(loop,manifest)
+            for member in loop._members(manifest):
                 count += 1
                 fixed = loop.db.execute("SELECT * FROM annotations WHERE id=?", (member["annotation_revision_id"],)).fetchone()
                 sample = loop.row("samples", member["sample_id"])
                 if not fixed or fixed["sample_id"] != sample["id"] or fixed["label"] != member["label"] or sample["object_hash"] != member["object_hash"]:
                     issues.append({"release": release["id"], "sample": sample["id"], "reason": "member_mismatch"})
+                if contract:
+                    evidence=contracts.member_evidence(loop,member,contract)
+                    warning_samples+=int(bool(evidence["warnings"]))
+            if contract and manifest["quality"]!=dict(contract_sha256=contract["sha256"],checked_samples=count,warning_samples=warning_samples):
+                raise LoopError("Release quality summary differs")
             indexed = loop.db.execute("SELECT COUNT(*) AS n FROM release_members WHERE release_id=?", (release["id"],)).fetchone()["n"]
             if indexed and indexed != count:
                 issues.append({"release": release["id"], "reason": "membership_index_count_mismatch"})

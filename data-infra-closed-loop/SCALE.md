@@ -6,7 +6,7 @@
 |---|---|---|
 | 接入 | core, bulk, video, service | 业务事件、稳定事件 ID、JSONL 持久化位点、媒体摘要 |
 | 数据平面 | storage, core | SQLite/PostgreSQL 元数据、文件/S3 内容寻址对象、原始视频 |
-| 质检与标注 | worker, core, annotation_view | 租约、隔离、个人权限、同轮投票、仲裁、无法判断 |
+| 质检与标注 | worker, core, contracts, annotation_view | 版本化契约、质量证据、租约、隔离、个人权限、同轮投票、仲裁、无法判断 |
 | 数据版本 | core, models | 固定标签与特征协议、磁盘暂存、分片清单、成员索引 |
 | 模型 | core, models | 可复现基线、训练导出、可移植模型登记、评估和部署 |
 | 流程控制 | workflow, canary | 持久化阶段、恢复、审批、灰度随机化与验收 |
@@ -32,6 +32,20 @@
 
 同一 group_id、相同特征字节摘要和媒体原件摘要不得跨训练/验证/测试划分。近重复筛查使用首段灰度 dHash 和分带候选检索，已发现候选由人工确认同源组。它尚不覆盖任意剪辑、镜头重排和全库近重复索引；不能当作零泄漏证明。历史旧版本的媒体划分锁未自动补写。
 
+### 3.1 处理契约 + 质量证据
+
+`contracts.py` 将特征契约作为不可变的版本记录。契约 JSON 由 `schema`、`producer`、可选 `config_sha256`、有序 `features`、`required_fields`、`require_media` 构成。每个特征有 `name/unit/min/max/on_violation`，范围边界包含端点；省略边界代表该方向不限。`on_violation` 为 error 或 warning，维度错配、非有限特征、必要字段缺失与要求的原件不可验证始终阻断。契约摘要来自规范化 JSON，需在该 schema 首次接入前登记；相同定义可幂等重试，不允许覆盖或事后给历史未登记数据背书。生产设置 `CLOSEDLOOP_REQUIRE_CONTRACT=1` 拒绝未登记的新 schema；历史数据仍保持原验证等级。
+
+| 质量证据 | 处理方式 |
+|---|---|
+| 数值 / 结构 / 必要元信息 | 逐项检查，机器可读失败码，不将业务特征值写入问题日志。 |
+| 约定范围 | error 自动隔离；warning 允许 READY 且保留告警。阈值应由实际开发团队确定。 |
+| 事件和媒体完整性 | 事件内容摘要、特征对象摘要；已登记契约中声明的媒体逐块核对原件 SHA-256（不等价于内容合规/语义验证）。 |
+| 并发与历史 | 状态、质检报告和审计记录同事务登记，报告绑定事件/对象/契约摘要和成功提交的租约尝试；过期租约不能写重复报告。 |
+| 数据发布 | 冻结每个成员的质检尝试号及报告 SHA-256，根清单固定契约摘要及警告样本数；读取训练/验证数据时重新验证质量证据。 |
+
+质检后使用 `quality-report SAMPLE_ID` 查询最近 20 次已完成检查。注册、读取及隔离定位由 operator API 提供，标注者只能查看分派样本的特征名、单位和告警。`worker --lease-seconds` 默认 300 秒，按实际媒体大小和对象 I/O P99 调整。原件真缺失时，隔离及完整性报告均会记录问题：需补齐准确原件后重试，不能把缺失备份宣称为完整快照；不可修复记录按实际保留策略处理。旧版无契约数据仅保证基础特征校验，不自动声称通过新契约。
+
 ## 4. 批量挖掘、标注和工作台接口
 
 候选池包括已复核错误（含高分错误）、反馈分歧、不确定分数、新来源覆盖、随机抽样。使用键集分页、有限扫描和有界抽样候选池，记录种子、截止时间、原因、参考版本、扫描规模和截断标记。置信分数未做业务校准，随机配额的入选概率没有估计，不能直接用候选集错误率推断总体风险。
@@ -45,6 +59,10 @@ API 请求均使用 Authorization Bearer 凭证。POST 请求 body 为 JSON 对�
 | POST /v1/predictions | inference | sample_id/request_id |
 | POST /v1/feedback | feedback | feedback_id/prediction_id/label/source/available_at |
 | POST /v1/samples | operator | after（可选） |
+| POST /v1/contracts/register | operator | 完整契约定义 |
+| POST /v1/contracts/get | operator | schema |
+| POST /v1/quality/sample | operator | sample_id |
+| GET /v1/quality/quarantine | operator | 无（最近 100 个隔离样本） |
 | POST /v1/annotations/assign | operator | sample_id/revision/voters/reviewer |
 | GET /v1/annotations/tasks | annotator | 无 |
 | GET /v1/annotations/review-tasks | reviewer | 无 |
@@ -142,6 +160,7 @@ docker compose exec -T worker python -m closedloop --root /runtime status
 | CLOSEDLOOP_IDENTITIES_FILE 或 IDENTITIES_JSON | 标注个人 ID → role/token |
 | CLOSEDLOOP_REQUIRE_ASSIGNMENTS | 服务工厂默认 1 |
 | CLOSEDLOOP_REQUIRE_POLICY | 严格数据用途要求，开发示例默认 0 |
+| CLOSEDLOOP_REQUIRE_CONTRACT | 严格版本化特征契约要求，开发示例默认 0 |
 
 S3 对象使用条件 PUT 防止覆盖，读取校验摘要。视频以流式单次 PUT 保存原件，受对象服务单次写入大小限制；超大对象需使用经过验证的 multipart 方案。/healthz 是进程存活，/readyz 检查数据库与 S3 桶访问。API 端口开发模式绑定本机，跨主机服务需内部 TLS 网关、限流、网络隔离和密钥轮换。数据库连接与全局写锁需要按负载调优。
 
@@ -169,9 +188,9 @@ integrity 核查事件与样本、样本与质检任务、对象摘要、原件�
 
 | 阶段 | 保障 |
 |---|---|
-| 获取一致视图 | SQLite 读事务；PostgreSQL REPEATABLE READ READ ONLY；显式确认 27 张业务表，无静默漏表。 |
+| 获取一致视图 | SQLite 读事务；PostgreSQL REPEATABLE READ READ ONLY；显式确认 29 张业务表，无静默漏表。 |
 | 导出 | 逐表 JSONL、列名及行数；元数据引用的不可变 JSON 对象与原件逐块校验 SHA-256；完成前保留 `.incomplete`。 |
 | 恢复 | 校验路径、格式版本、schema 指纹、文件摘要；只允许隔离的空元数据库，先内容寻址写对象，再按依赖顺序同事务登记数据。 |
 | 恢复后 | 全量引用对账；失败回滚元数据（可能保留待调查的无引用对象）；活动部署、标签、版本和血缘保留；运行中租约过期重领，旧提交被拒绝。 |
 
-逻辑导出不会复制凭证、PostgreSQL WAL 或存储服务内部配置。快照应来自可信位置，SHA-256 防误损而非对抗有权限重写文件及清单的攻击者。正式迁移前先停止旧服务的生产输入和协调器，确保唯一写入方，重新设置业务密钥和数据授权。源对象在备份期间需要保持不可变、不得物理清理。大型全量导出会持有数据库快照并逐个读取对象，需预留元数据版本保留空间、备份磁盘与对象 I/O 预算；不是增量快照服务。PostgreSQL/S3 的实际备份策略（PITR、版本、保留与跨区域恢复）要与用户拥有的基础设施配合完成故障演练。实际 RPO/RTO 和生产容量不从本地测试推算。
+逻辑导出不会复制凭证、PostgreSQL WAL 或存储服务内部配置。快照应来自可信位置，SHA-256 防误损而非对抗有权限重写文件及清单的攻击者。仅相同逻辑 schema 的版本可直接恢复；旧快照应先在对应旧版本恢复，再执行经过验证的结构迁移。正式迁移前先停止旧服务的生产输入和协调器，确保唯一写入方，重新设置业务密钥和数据授权。源对象在备份期间需要保持不可变、不得物理清理。大型全量导出会持有数据库快照并逐个读取对象，需预留元数据版本保留空间、备份磁盘与对象 I/O 预算；不是增量快照服务。PostgreSQL/S3 的实际备份策略（PITR、版本、保留与跨区域恢复）要与用户拥有的基础设施配合完成故障演练。实际 RPO/RTO 和生产容量不从本地测试推算。

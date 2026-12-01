@@ -55,8 +55,9 @@ function resetMedia() {
 }
 function logout() {
   session=null; selectedTask=null;selectedWorkflow=null;cursor="";resetMedia();
-  for (const id of ["operator","labeling","refresh","logout","task-detail","workflow-detail","experiment-json"]) $(id).hidden=true;
-  for(const id of ["metrics","workflows","samples","experiments","tasks","sample-features","vote-evidence","workflow-json","experiment-json"]) $(id).replaceChildren();
+  for (const id of ["operator","labeling","refresh","logout","task-detail","workflow-detail","experiment-json","quality-json","sample-warnings"]) $(id).hidden=true;
+  for(const id of ["metrics","workflows","samples","experiments","tasks","sample-features","vote-evidence","workflow-json","experiment-json","quality-json","quality-summary","quarantine","sample-warnings"]) $(id).replaceChildren();
+  $("quality-id").value="";
   $("sample-summary").textContent="";
   $("login").hidden=false;$("token").value="";$("session-name").textContent="未连接";notice("");
 }
@@ -79,8 +80,8 @@ async function refresh() {
   if(session.role==="operator") await refreshOperator(); else await refreshTasks();
 }
 async function refreshOperator() {
-  const [status,queue,workflows,experiments]=await Promise.all([
-    request("/v1/status"),request("/v1/queue"),request("/v1/workflows"),request("/v1/experiments")]);
+  const [status,queue,workflows,experiments,quarantine]=await Promise.all([
+    request("/v1/status"),request("/v1/queue"),request("/v1/workflows"),request("/v1/experiments"),request("/v1/quality/quarantine")]);
   const metrics=[["接入事件",status.events],["已质检样本",status.jobs.SUCCEEDED||0],["待处理",queue.pending],
     ["过期租约",queue.expired,true],["隔离样本",queue.quarantined,true],["数据版本",status.releases]];
   $("metrics").replaceChildren(...metrics.map(([name,value,alert])=>{
@@ -88,6 +89,10 @@ async function refreshOperator() {
     const label=document.createElement("span");label.textContent=name;const count=document.createElement("strong");count.textContent=value;div.append(label,count);return div;
   }));
   $("active-model").textContent=status.active_deployment?"活动模型 · "+status.active_deployment.run_id:"尚无活动模型";
+  $("quality-summary").textContent="已登记 "+status.feature_contracts+" 个契约 · 已完成 "+status.quality_checks+" 次质量检查（含重复检查）";
+  rows($("quarantine"),quarantine,r=>[r.sample_id,r.source,r.error],r=>button("证据",async()=>{
+    $("quality-kind").value="sample";$("quality-id").value=r.sample_id;await showQuality();
+  }),4,"暂无隔离样本");
   rows($("workflows"),workflows,w=>[w.id,w.stage,w.state],w=>button("详情",()=>showWorkflow(w.id)),4,"暂无闭环迭代");
   rows($("experiments"),experiments,e=>[e.id,e.state,e.end_at],e=>button("报告",async()=>{
     const report=await request("/v1/experiments/report",{experiment_id:e.id});
@@ -97,6 +102,12 @@ async function refreshOperator() {
   cursor="";await listSamples();
   if(selectedWorkflow) await showWorkflow(selectedWorkflow);
 }
+async function showQuality() {
+  const id=$("quality-id").value.trim(), contract=$("quality-kind").value==="contract";
+  const result=contract?await request("/v1/contracts/get",{schema:id}):await request("/v1/quality/sample",{sample_id:id});
+  $("quality-json").textContent=JSON.stringify(result,null,2);$("quality-json").hidden=false;
+}
+$("quality-form").addEventListener("submit",event=>{event.preventDefault();busy(event.submitter,showQuality);});
 async function listSamples() {
   const found=await request("/v1/samples",{after:cursor});
   rows($("samples"),found,s=>[s.id,s.source,s.event_time],s=>button("选择",async()=>{
@@ -162,8 +173,12 @@ async function showTask(task) {
   selectedTask={sample_id:details.sample_id,revision:details.revision,details};resetMedia();
   $("task-detail").hidden=false;$("sample-summary").textContent=details.source+" · "+details.feature_schema+" · "+details.event_time;
   $("sample-features").replaceChildren(...details.features.map((v,i)=>{
-    const span=document.createElement("span");span.className="feature";span.textContent="x"+(i+1)+" = "+Number(v).toPrecision(5);return span;
+    const span=document.createElement("span"),feature=details.feature_definitions?.[i];span.className="feature";
+    span.textContent=(feature?feature.name:"x"+(i+1))+" = "+Number(v).toPrecision(5)+(feature?" "+feature.unit:"");return span;
   }));
+  const warnings=details.quality_warnings||[];
+  $("sample-warnings").textContent="质量告警："+warnings.map(w=>w.code+(w.field?" / "+w.field:"")).join("；");
+  $("sample-warnings").hidden=!warnings.length;
   $("load-media").hidden=!details.has_media;$("review-evidence").hidden=!reviewer;
   $("vote-evidence").replaceChildren();
   if(reviewer) for(const vote of details.votes) {

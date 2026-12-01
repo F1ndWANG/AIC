@@ -57,16 +57,18 @@ jobs:
       AWS_DEFAULT_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install -r requirements-infra.txt
+      - name: Build the actual service image for integration
+        run: docker build -t closedloop-acceptance .
+        timeout-minutes: 6
       - name: Start disposable SeaweedFS S3-compatible service
         run: |
           docker run --rm -d --name closedloop-s3 -p 127.0.0.1:8333:8333 \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e S3_BUCKET=closedloop-ci \
             chrislusf/seaweedfs:4.56 mini -dir=/data
-          python - <<'PYTHON'
+          docker run --rm -i --network host \
+            -e CLOSEDLOOP_S3_ENDPOINT -e CLOSEDLOOP_S3_BUCKET \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+            closedloop-acceptance python - <<'PYTHON'
           import boto3, os, time
           from botocore.config import Config
           client = boto3.client("s3", endpoint_url=os.environ["CLOSEDLOOP_S3_ENDPOINT"],
@@ -80,21 +82,21 @@ jobs:
           else:
               raise RuntimeError("S3 fixture did not become ready")
           PYTHON
-      - name: Install FFmpeg if absent
-        run: |
-          if ! command -v ffmpeg || ! command -v ffprobe; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
       - name: Create dedicated restore database
         run: |
-          python - <<'PYTHON'
+          docker run --rm -i --network host -e CLOSEDLOOP_POSTGRES_DSN \
+            closedloop-acceptance python - <<'PYTHON'
           import os, psycopg
           with psycopg.connect(os.environ["CLOSEDLOOP_POSTGRES_DSN"], autocommit=True) as conn:
               conn.execute("CREATE DATABASE closedloop_restore_ci")
           PYTHON
       - name: Real PostgreSQL, S3-compatible media and cross-backend recovery
-        run: python -m closedloop.integration --external --events 200
+        run: |
+          docker run --rm --network host \
+            -e CLOSEDLOOP_POSTGRES_DSN -e CLOSEDLOOP_S3_ENDPOINT -e CLOSEDLOOP_S3_BUCKET \
+            -e CLOSEDLOOP_S3_PREFIX -e CLOSEDLOOP_RESTORE_DSN -e CLOSEDLOOP_RESTORE_S3_PREFIX \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+            closedloop-acceptance python -m closedloop.integration --external --events 200
       - if: failure()
         run: docker logs closedloop-s3 || true
   compose-smoke:
