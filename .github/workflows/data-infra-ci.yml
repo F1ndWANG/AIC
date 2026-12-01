@@ -1,0 +1,100 @@
+name: Data Infra CI
+on:
+  push:
+    paths:
+      - 'data-infra-closed-loop/**'
+      - '.github/workflows/data-infra-ci.yml'
+  pull_request:
+    paths:
+      - 'data-infra-closed-loop/**'
+      - '.github/workflows/data-infra-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: data-infra-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    working-directory: data-infra-closed-loop
+jobs:
+  local:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
+      - run: python -m compileall -q closedloop tests
+      - run: node --check closedloop/console/app.js
+      - run: python -m closedloop.integration --events 1000 --skip-video
+  backends:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: closedloop
+          POSTGRES_PASSWORD: ci_fixture_only
+          POSTGRES_DB: closedloop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U closedloop -d closedloop"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      CLOSEDLOOP_POSTGRES_DSN: postgresql://closedloop:ci_fixture_only@127.0.0.1:5432/closedloop
+      CLOSEDLOOP_S3_ENDPOINT: http://127.0.0.1:9000
+      CLOSEDLOOP_S3_BUCKET: closedloop-ci
+      CLOSEDLOOP_S3_PREFIX: integration
+      AWS_ACCESS_KEY_ID: fixture-access
+      AWS_SECRET_ACCESS_KEY: fixture-secret-ephemeral
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-infra.txt
+      - name: Start disposable S3-compatible service
+        run: |
+          docker run --rm -d --name closedloop-s3 -p 127.0.0.1:9000:9000 \
+            -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" \
+            -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/ready > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:9000/minio/health/ready
+          python -c 'import boto3,os; boto3.client("s3",endpoint_url=os.environ["CLOSEDLOOP_S3_ENDPOINT"]).create_bucket(Bucket=os.environ["CLOSEDLOOP_S3_BUCKET"])'
+      - name: Install FFmpeg if absent
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Real PostgreSQL, S3-compatible service and media acceptance
+        run: python -m closedloop.integration --external --events 200
+      - if: failure()
+        run: docker logs closedloop-s3
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m closedloop.devconfig
+      - run: docker compose config --quiet
+      - run: docker compose up --build -d --scale worker=2 --wait --wait-timeout 180
+      - name: Exercise real HTTP ingress, Worker and dashboard
+        run: python -m closedloop.compose_smoke
+      - if: failure()
+        run: docker compose logs --tail=100
+      - if: always()
+        run: docker compose down --volumes
