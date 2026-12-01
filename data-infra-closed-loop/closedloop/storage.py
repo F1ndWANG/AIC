@@ -47,6 +47,10 @@ class Postgres:
             return
         return self.connection.execute(sql.replace("?", "%s"), parameters)
 
+    def executemany(self, sql, rows):
+        with self.connection.cursor() as cursor:
+            cursor.executemany(sql.replace("?", "%s"), rows)
+
     def begin_queue(self):
         self.connection.execute("BEGIN")
 

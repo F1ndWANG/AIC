@@ -16,7 +16,7 @@ python3 -m closedloop --root runtime/demo lineage request-0
 python3 -m closedloop.integration --events 1000 --skip-video
 ```
 
-demo 和 integration 使用合成特征、模拟标注与模型。demo 需要空运行目录，重复运行请换目录。integration 使用临时目录，自动验证反馈迭代、灰度、并发 Worker、租约恢复与对象对账。安装 FFmpeg/FFprobe 后去掉 `--skip-video` 可验证生成的真实视频文件。合成测试的指标变化不代表视频模型或生产业务效果。
+demo 和 integration 使用合成特征、模拟标注与模型。demo 需要空运行目录，重复运行请换目录。integration 使用临时目录，自动验证反馈迭代、灰度、并发 Worker、租约恢复、快照恢复与对象对账。安装 FFmpeg/FFprobe 后去掉 `--skip-video` 可验证生成的真实视频文件。合成测试的指标变化不代表视频模型或生产业务效果。
 
 ## 架构与工作台
 
@@ -134,7 +134,17 @@ python3 -m closedloop.maintenance --root runtime/business backup backup-001
 python3 -m closedloop.maintenance restore backup-001 restored-001
 ```
 
-备份与恢复目标必须是新目录。恢复时核对每个文件及数据库引用。数据撤回阻止后续禁止用途，并能定位保留版本的依赖；真实物理删除和外部备份保留规则需由业务策略指定。
+跨后端逻辑快照（SQLite/PostgreSQL、文件/S3 可组合）：
+
+```bash
+# 在源环境执行；必须是专用数据库，目标快照目录不存在
+python3 -m closedloop.snapshot --root runtime/business export snapshot-001
+# 切换连接设置至隔离的新空数据库与独立对象前缀（或未配置外部连接的本地环境）
+python3 -m closedloop.snapshot --root runtime/restored restore snapshot-001
+python3 -m closedloop.maintenance --root runtime/restored integrity
+```
+
+逻辑快照包含元数据 JSONL、内容寻址对象、媒体原件、表结构指纹及文件摘要。恢复只允许空元数据目标，核对全部引用，保留血缘和活动部署，并使旧任务租约失效。切换正式流量前隔离旧集群、重新校验数据授权、配置服务凭证并进行试运行；不要让两套协调器对同一生产任务独立执行。快照含业务数据及历史保留样本，请放在受限、加密、有保留策略的存储中。它不替代数据库 PITR 或跨区域容灾。数据撤回阻止后续禁止用途，并能定位保留版本的依赖；真实物理删除和备份保留规则需由业务策略指定。
 
 ## 工程资料
 

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from . import maintenance, workflow
+from . import maintenance, snapshot, workflow
 from .acceptance import verify
 from .core import Loop, LoopError, now
 from .video import ingest_video, near_duplicates
@@ -116,6 +116,74 @@ def remote_contract():
     return True
 
 
+def snapshot_case(loop, folder, environment):
+    """Exercise portable recovery with actual durable artifacts and in-flight work."""
+    root = Path(folder)
+    sid = loop.ingest({"event_id":"integration-snapshot-in-flight","group_id":"snapshot-in-flight",
+                       "source":"synthetic","event_time":now(),"features":[1,2]})
+    abandoned = loop.claim(lease_seconds=1800)
+    require(abandoned and abandoned["sample_id"]==sid,"Snapshot fixture did not acquire lease")
+    expected = {key:loop.lineage(key) for key in ("request-0","integration-request-0")}
+    active = loop.active()
+    report = snapshot.export_snapshot(loop,root/"source-snapshot")
+
+    def check(target):
+        require(target.active()==active,"Restored active deployment differs")
+        require(all(target.lineage(key)==value for key,value in expected.items()),"Restored lineage differs")
+        require(target.row("jobs",abandoned["id"])["state"]=="RUNNING","Missing unfinished work")
+
+    def resume(target):
+        job = target.claim()
+        require(job and job["sample_id"]==sid and job["token"]!=abandoned["token"],"Restore did not fence old lease")
+        try:
+            target.complete(abandoned)
+        except LoopError:
+            pass
+        else:
+            raise LoopError("Restored backend accepted stale worker token")
+        require(target.complete(job)=="READY","Restored backend could not finish work")
+
+    # The first destination uses SQLite + files even when the source is PG/S3.
+    # If a second external destination was configured, export the restored local
+    # database back to PG/S3, thereby testing both portability directions.
+    with patch.dict(os.environ,{"CLOSEDLOOP_POSTGRES_DSN":"","CLOSEDLOOP_S3_BUCKET":""}):
+        local=Loop(root/"restored-local")
+        try:
+            restored=snapshot.restore_snapshot(local,root/"source-snapshot")
+            check(local)
+            if environment:
+                snapshot.export_snapshot(local,root/"local-snapshot")
+            resume(local)
+            require(maintenance.integrity(local)["passed"],"Restored local integrity failed")
+        finally:
+            local.close()
+    result={"exported_files":report["files"],"exported_bytes":report["bytes"],
+            "metadata_tables":restored["metadata_tables"],"local_restore_verified":True,
+            "lineage_verified":True,"lease_recovery_verified":True,
+            "media_objects":report["media"]}
+    if environment:
+        with patch.dict(os.environ,environment):
+            target=Loop(root/"restored-external")
+            try:
+                recovered=snapshot.restore_snapshot(target,root/"local-snapshot")
+                check(target)
+                resume(target)
+                # PostgreSQL sequence must advance after imported audit IDs.
+                before=target.db.execute("SELECT MAX(seq) AS seq FROM audit").fetchone()["seq"]
+                with target.transaction():
+                    target.audit("snapshot_acceptance","integration",{})
+                after=target.db.execute("SELECT MAX(seq) AS seq FROM audit").fetchone()["seq"]
+                require(after>before,"Audit identity did not advance after restore")
+                require(maintenance.integrity(target)["passed"],"Restored external integrity failed")
+                result.update({"external_restore_verified":True,"audit_sequence_verified":True,
+                               "external_integrity":recovered["integrity"]["passed"]})
+            finally:
+                target.close()
+    # The original source is still independent and can complete its own lease.
+    require(loop.complete(abandoned)=="READY","Source changed during snapshot round trip")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--external",action="store_true")
@@ -127,6 +195,16 @@ def main():
         require(pg and s3,"External integration requires configured PostgreSQL and S3")
     elif pg or s3:
         raise LoopError("Explicit --external required for dedicated backend writes")
+    restore_dsn=os.getenv("CLOSEDLOOP_RESTORE_DSN")
+    restore_prefix=os.getenv("CLOSEDLOOP_RESTORE_S3_PREFIX")
+    environment=None
+    if restore_dsn or restore_prefix:
+        source_prefix=os.getenv("CLOSEDLOOP_S3_PREFIX","closedloop").strip("/")
+        require(args.external and bool(restore_dsn) and bool(restore_prefix),
+                "External restore requires a dedicated destination DSN and S3 prefix")
+        require(restore_dsn!=os.getenv("CLOSEDLOOP_POSTGRES_DSN") and restore_prefix.strip("/")
+                and restore_prefix.strip("/")!=source_prefix,"Restore destination must differ from source")
+        environment={"CLOSEDLOOP_POSTGRES_DSN":restore_dsn,"CLOSEDLOOP_S3_PREFIX":restore_prefix}
     require(1<=args.events<=10000,"Invalid fixture size")
     with tempfile.TemporaryDirectory() as temporary:
         root=Path(temporary)/"runtime"
@@ -138,6 +216,7 @@ def main():
             result["orchestration"]=orchestration(loop)
             if not args.skip_video:
                 result["media"]=media_case(loop,temporary)
+            result["snapshot"]=snapshot_case(loop,temporary,environment)
             result["integrity"]=maintenance.integrity(loop)
             require(result["integrity"]["passed"],"Integrity verification failed")
         finally:

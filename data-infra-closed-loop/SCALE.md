@@ -10,7 +10,7 @@
 | 数据版本 | core, models | 固定标签与特征协议、磁盘暂存、分片清单、成员索引 |
 | 模型 | core, models | 可复现基线、训练导出、可移植模型登记、评估和部署 |
 | 流程控制 | workflow, canary | 持久化阶段、恢复、审批、灰度随机化与验收 |
-| 观测与恢复 | drift, monitor, maintenance | 数据漂移、阈值告警、完整性对账、本地快照恢复 |
+| 观测与恢复 | drift, monitor, maintenance, snapshot | 数据漂移、阈值告警、完整性对账、跨后端逻辑快照恢复 |
 | 工作台 | service, console | 运维、标注、独立复核三个界面，审计员 API 独立 |
 
 各生产业务应先确定 feature_schema（处理代码、配置、维度、语义）、任务标签规范和可信反馈源。当前系统支持同维数值特征的三分类模型。现成视频处理仅提供 PTS 时序统计和首段抽帧指纹，用于基础设施实例。
@@ -161,6 +161,17 @@ python3 -m closedloop.integration --events 10000 --skip-video
 python3 -m closedloop.maintenance integrity
 ```
 
-配置好专用空 PostgreSQL 数据库以及 S3 桶后，显式 `python3 -m closedloop.integration --external --events 200`，验证实际后端与 FFmpeg。该命令会在测试数据库保留合成数据，不清除已存在资源。CI 定义见仓库 .github/workflows/data-infra-ci.yml（若存在），其中 Compose smoke 通过真实 HTTP 调用，外部后端任务使用隔离的测试容器。
+配置好专用空 PostgreSQL 数据库以及 S3 桶后，显式 `python3 -m closedloop.integration --external --events 200`，验证实际后端与 FFmpeg。要测试双向迁移，另设 `CLOSEDLOOP_RESTORE_DSN`（新空数据库）及 `CLOSEDLOOP_RESTORE_S3_PREFIX`（同桶内独立空前缀）；验收将先从 PostgreSQL/S3 导出，恢复到 SQLite/文件，再将该本地快照恢复到外部目标。该命令会在测试数据库保留合成数据，不清除已存在资源。[CI 定义](../.github/workflows/data-infra-ci.yml) 的 Compose smoke 通过真实 HTTP 调用，外部后端任务使用隔离的 PostgreSQL 16、SeaweedFS S3 兼容服务及 FFmpeg。
 
-integrity 核查事件与样本、样本与质检任务、对象摘要、原件摘要、标签修订和清单索引。生产写入期间结果不是单时点视图，大型全量核查建议在一致快照上运行。maintenance backup/restore 提供 SQLite + 本地对象的一致快照与校验恢复。PostgreSQL/S3 的实际备份策略（PITR、版本、保留与跨区域恢复）要与用户拥有的基础设施配合完成故障演练。实际 RPO/RTO 和生产容量不从本地测试推算。
+integrity 核查事件与样本、样本与质检任务、对象摘要、原件摘要、标签修订和清单索引。生产写入期间结果不是单时点视图，大型全量核查建议在一致快照上运行。maintenance backup/restore 提供 SQLite + 本地对象的一致快照与校验恢复；snapshot export/restore 则提供后端无关的逻辑快照。
+
+### 8.1 逻辑快照及迁移保障
+
+| 阶段 | 保障 |
+|---|---|
+| 获取一致视图 | SQLite 读事务；PostgreSQL REPEATABLE READ READ ONLY；显式确认 27 张业务表，无静默漏表。 |
+| 导出 | 逐表 JSONL、列名及行数；元数据引用的不可变 JSON 对象与原件逐块校验 SHA-256；完成前保留 `.incomplete`。 |
+| 恢复 | 校验路径、格式版本、schema 指纹、文件摘要；只允许隔离的空元数据库，先内容寻址写对象，再按依赖顺序同事务登记数据。 |
+| 恢复后 | 全量引用对账；失败回滚元数据（可能保留待调查的无引用对象）；活动部署、标签、版本和血缘保留；运行中租约过期重领，旧提交被拒绝。 |
+
+逻辑导出不会复制凭证、PostgreSQL WAL 或存储服务内部配置。快照应来自可信位置，SHA-256 防误损而非对抗有权限重写文件及清单的攻击者。正式迁移前先停止旧服务的生产输入和协调器，确保唯一写入方，重新设置业务密钥和数据授权。源对象在备份期间需要保持不可变、不得物理清理。大型全量导出会持有数据库快照并逐个读取对象，需预留元数据版本保留空间、备份磁盘与对象 I/O 预算；不是增量快照服务。PostgreSQL/S3 的实际备份策略（PITR、版本、保留与跨区域恢复）要与用户拥有的基础设施配合完成故障演练。实际 RPO/RTO 和生产容量不从本地测试推算。
