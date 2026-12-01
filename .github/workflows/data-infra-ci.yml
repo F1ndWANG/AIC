@@ -47,7 +47,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 15
     env:
       CLOSEDLOOP_POSTGRES_DSN: postgresql://closedloop:ci_fixture_only@127.0.0.1:5432/closedloop
-      CLOSEDLOOP_S3_ENDPOINT: http://127.0.0.1:9000
+      CLOSEDLOOP_S3_ENDPOINT: http://127.0.0.1:8333
       CLOSEDLOOP_S3_BUCKET: closedloop-ci
       CLOSEDLOOP_S3_PREFIX: integration
       AWS_ACCESS_KEY_ID: fixture-access
@@ -59,18 +59,25 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements-infra.txt
-      - name: Start disposable S3-compatible service
+      - name: Start disposable SeaweedFS S3-compatible service
         run: |
-          docker run --rm -d --name closedloop-s3 -p 127.0.0.1:9000:9000 \
-            -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" \
-            -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
-            quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
-          for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:9000/minio/health/ready > /dev/null; then break; fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:9000/minio/health/ready
-          python -c 'import boto3,os; boto3.client("s3",endpoint_url=os.environ["CLOSEDLOOP_S3_ENDPOINT"]).create_bucket(Bucket=os.environ["CLOSEDLOOP_S3_BUCKET"])'
+          docker run --rm -d --name closedloop-s3 -p 127.0.0.1:8333:8333 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e S3_BUCKET=closedloop-ci \
+            chrislusf/seaweedfs:4.56 mini -dir=/data
+          python - <<'PYTHON'
+          import boto3, os, time
+          from botocore.config import Config
+          client = boto3.client("s3", endpoint_url=os.environ["CLOSEDLOOP_S3_ENDPOINT"],
+                                config=Config(connect_timeout=2, read_timeout=2, retries={"total_max_attempts": 1}))
+          for attempt in range(60):
+              try:
+                  client.head_bucket(Bucket=os.environ["CLOSEDLOOP_S3_BUCKET"])
+                  break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("S3 fixture did not become ready")
+          PYTHON
       - name: Install FFmpeg if absent
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
@@ -80,7 +87,7 @@ jobs:
       - name: Real PostgreSQL, S3-compatible service and media acceptance
         run: python -m closedloop.integration --external --events 200
       - if: failure()
-        run: docker logs closedloop-s3
+        run: docker logs closedloop-s3 || true
   compose-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 20

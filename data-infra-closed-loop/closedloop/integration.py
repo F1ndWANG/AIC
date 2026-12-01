@@ -94,6 +94,28 @@ def media_case(loop, folder):
     return {"decoded_video_samples":2,"duplicate_found":True,"split_protected":True}
 
 
+def remote_contract():
+    """Verify that the configured disposable S3 service honors conditional PUT."""
+    import boto3
+    from botocore.exceptions import ClientError
+    client = boto3.client("s3", endpoint_url=os.getenv("CLOSEDLOOP_S3_ENDPOINT") or None)
+    bucket = os.environ["CLOSEDLOOP_S3_BUCKET"]
+    prefix = os.getenv("CLOSEDLOOP_S3_PREFIX", "closedloop").strip("/")
+    import uuid
+    key = prefix + "/integration-conditional-" + uuid.uuid4().hex
+    client.put_object(Bucket=bucket, Key=key, Body=b"original", IfNoneMatch="*")
+    try:
+        client.put_object(Bucket=bucket, Key=key, Body=b"changed", IfNoneMatch="*")
+    except ClientError as exc:
+        require(exc.response["Error"]["Code"] in ("PreconditionFailed", "412"), "Unexpected conditional PUT status")
+    else:
+        raise LoopError("S3 backend did not enforce If-None-Match")
+    response = client.get_object(Bucket=bucket, Key=key)
+    with response["Body"] as body:
+        require(body.read() == b"original", "S3 conditional write modified existing content")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--external",action="store_true")
@@ -109,6 +131,8 @@ def main():
     with tempfile.TemporaryDirectory() as temporary:
         root=Path(temporary)/"runtime"
         result=verify(root,4,args.events)
+        if args.external:
+            result["conditional_put_verified"]=remote_contract()
         loop=Loop(root)
         try:
             result["orchestration"]=orchestration(loop)
