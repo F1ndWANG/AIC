@@ -1,3 +1,23 @@
+x-loop-environment: &loop-environment
+  CLOSEDLOOP_POSTGRES_DSN: "postgresql://closedloop:${CLOSEDLOOP_DB_PASSWORD}@postgres:5432/closedloop"
+  CLOSEDLOOP_S3_BUCKET: ${CLOSEDLOOP_S3_BUCKET:-}
+  CLOSEDLOOP_S3_ENDPOINT: ${CLOSEDLOOP_S3_ENDPOINT:-}
+  CLOSEDLOOP_S3_PREFIX: ${CLOSEDLOOP_S3_PREFIX:-closedloop}
+  CLOSEDLOOP_ROOT: /runtime
+  CLOSEDLOOP_REQUIRE_POLICY: ${CLOSEDLOOP_REQUIRE_POLICY:-0}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+x-loop: &loop
+  build: .
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment: *loop-environment
+  volumes:
+    - objects:/runtime
+  restart: unless-stopped
 services:
   postgres:
     image: postgres:16
@@ -13,22 +33,33 @@ services:
       timeout: 5s
       retries: 20
   worker:
-    build: .
-    depends_on:
-      postgres:
-        condition: service_healthy
+    <<: *loop
+    command: ["python", "-m", "closedloop.worker", "--root", "/runtime"]
+  coordinator:
+    <<: *loop
+    command: ["python", "-m", "closedloop.workflow", "--root", "/runtime", "serve"]
+  api:
+    <<: *loop
     environment:
-      CLOSEDLOOP_POSTGRES_DSN: "postgresql://closedloop:${CLOSEDLOOP_DB_PASSWORD}@postgres:5432/closedloop"
-      CLOSEDLOOP_S3_BUCKET: ${CLOSEDLOOP_S3_BUCKET:-}
-      CLOSEDLOOP_S3_ENDPOINT: ${CLOSEDLOOP_S3_ENDPOINT:-}
-      CLOSEDLOOP_S3_PREFIX: ${CLOSEDLOOP_S3_PREFIX:-closedloop}
-      AWS_REGION: ${AWS_REGION:-us-east-1}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
-    volumes:
-      - objects:/runtime
-    restart: unless-stopped
+      <<: *loop-environment
+      CLOSEDLOOP_TOKEN_WRITER: ${CLOSEDLOOP_TOKEN_WRITER:-}
+      CLOSEDLOOP_TOKEN_INFERENCE: ${CLOSEDLOOP_TOKEN_INFERENCE:-}
+      CLOSEDLOOP_TOKEN_FEEDBACK: ${CLOSEDLOOP_TOKEN_FEEDBACK:-}
+      CLOSEDLOOP_TOKEN_OPERATOR: ${CLOSEDLOOP_TOKEN_OPERATOR:-}
+      CLOSEDLOOP_TOKEN_AUDITOR: ${CLOSEDLOOP_TOKEN_AUDITOR:-}
+      CLOSEDLOOP_IDENTITIES_JSON: ${CLOSEDLOOP_IDENTITIES_JSON:-}
+      CLOSEDLOOP_REQUIRE_ASSIGNMENTS: "1"
+    command: ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "--threads", "4", "--timeout", "120", "closedloop.service:create_env_app()"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/readyz', timeout=10).close()"]
+      interval: 15s
+      timeout: 12s
+      retries: 10
+  monitor:
+    <<: *loop
+    command: ["python", "-m", "closedloop.monitor", "--root", "/runtime", "--watch", "--interval", "60"]
 volumes:
   metadata:
   objects:

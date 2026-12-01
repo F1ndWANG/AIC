@@ -24,7 +24,7 @@ def verify(root, workers, events):
         for index in range(events):
             loop.ingest({"event_id": "acceptance-" + str(index),
                          "group_id": "acceptance-" + str(index), "source": "synthetic",
-                         "event_time": now(), "features": [index, 0]})
+                         "event_time": now(), "features": [index, 0], "feature_schema": "acceptance_queue_v1"})
         abandoned = loop.claim(lease_seconds=.05)
         time.sleep(.06)
 

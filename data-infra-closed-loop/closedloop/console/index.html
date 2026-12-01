@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data Infra · 数据闭环</title>
+<link rel="stylesheet" href="/console/style.css">
+<script defer src="/console/app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="symbol" aria-hidden="true">↻</span><span>Data Infra <small>数据闭环工作台</small></span></div>
+  <div class="top-actions"><span id="session-name" class="muted">未连接</span><button id="refresh" hidden>刷新</button><button id="logout" hidden>退出</button></div>
+</header>
+<main>
+<section id="login" class="login card">
+  <h1>连接数据闭环服务</h1>
+  <p class="muted">使用部署时配置的角色或个人访问凭证。凭证仅保存在当前页面内存中。</p>
+  <form id="login-form">
+    <label>工作角色<select id="role"><option value="operator">运维 / 数据管理员</option><option value="annotator">标注员</option><option value="reviewer">复核员</option></select></label>
+    <label>访问令牌<input id="token" type="password" required autocomplete="off" placeholder="输入访问凭证"></label>
+    <button class="primary" type="submit">进入工作台</button>
+  </form>
+</section>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<section id="operator" hidden>
+  <div class="section-title"><div><h1>数据与迭代概览</h1><p class="muted">查看实体规模、任务积压和闭环执行进度。</p></div><div id="active-model" class="status"></div></div>
+  <div id="metrics" class="metrics"></div>
+  <div class="columns">
+    <section class="card">
+      <h2>闭环编排</h2>
+      <div class="table-wrap"><table><thead><tr><th>迭代 ID</th><th>阶段</th><th>状态</th><th></th></tr></thead><tbody id="workflows"></tbody></table></div>
+      <div id="workflow-detail" hidden>
+        <h3>迭代详情</h3>
+        <pre id="workflow-json"></pre>
+        <div class="actions"><button id="approve-canary" hidden class="primary">批准开始灰度</button><button id="approve-promotion" hidden class="primary">批准模型晋升</button><button id="cancel-workflow" hidden>取消迭代</button></div>
+      </div>
+    </section>
+    <section class="card">
+      <h2>创建闭环</h2>
+      <form id="workflow-form">
+        <label>迭代 ID<input id="workflow-id" required placeholder="例如 fluency-december"></label>
+        <label>标注预算<input id="budget" type="number" min="1" max="10000" value="30" required></label>
+        <label>投票人员（逗号分隔，可留空）<input id="workflow-voters" placeholder="alice,bob"></label>
+        <label>独立复核员<input id="workflow-reviewer" placeholder="carol"></label>
+        <details><summary>灰度与评估策略</summary>
+          <p class="muted small">修改正式业务的可信反馈来源、观察窗口、覆盖率和验收门槛。</p>
+          <textarea id="workflow-config" rows="12" spellcheck="false">{
+  "min_accuracy": 0.7,
+  "max_regression": 0.0,
+  "auto_canary": false,
+  "auto_promote": false,
+  "experiment": {
+    "candidate_bps": 1000,
+    "duration_seconds": 3600,
+    "maturity_seconds": 3600,
+    "feedback_source": "reviewed_business_feedback",
+    "min_units": 100,
+    "min_coverage": 0.9
+  }
+}</textarea>
+        </details>
+        <button class="primary" type="submit">创建迭代</button>
+      </form>
+    </section>
+  </div>
+  <div class="columns">
+    <section class="card">
+      <h2>待标注样本</h2>
+      <div class="table-wrap"><table><thead><tr><th>样本</th><th>来源</th><th>时间</th><th></th></tr></thead><tbody id="samples"></tbody></table></div>
+      <button id="next-samples">下一页</button>
+    </section>
+    <section class="card">
+      <h2>标注任务分派</h2>
+      <form id="assign-form">
+        <label>样本 ID<input id="assign-sample" required></label>
+        <label>修订轮次<input id="revision" type="number" min="1" value="1" required></label>
+        <label>投票人员（逗号分隔，至少两名）<input id="assign-voters" required placeholder="alice,bob"></label>
+        <label>独立复核员<input id="assign-reviewer" required placeholder="carol"></label>
+        <button class="primary" type="submit">分派任务</button>
+      </form>
+    </section>
+  </div>
+  <section class="card">
+    <h2>灰度观察</h2>
+    <div class="table-wrap"><table><thead><tr><th>实验 ID</th><th>状态</th><th>观察截止</th><th></th></tr></thead><tbody id="experiments"></tbody></table></div>
+    <pre id="experiment-json" hidden></pre>
+  </section>
+</section>
+<section id="labeling" hidden>
+  <div class="section-title"><div><h1 id="annotation-title">标注工作台</h1><p class="muted">查看分派给当前身份的任务，并提交不可覆盖的修订记录。</p></div></div>
+  <div class="columns annotation-columns">
+    <section class="card"><h2>待办任务</h2><div id="tasks" class="task-list"></div></section>
+    <section id="task-detail" class="card" hidden>
+      <h2>样本证据</h2>
+      <p id="sample-summary" class="muted"></p>
+      <div id="sample-features" class="features"></div>
+      <button id="load-media" hidden>加载原始视频（最多 32 MiB）</button>
+      <video id="preview" controls playsinline hidden></video>
+      <p class="small muted">标签 0/1/2 的业务定义由项目管理员提供。依据确认的任务规范判断；无法确定时请选择无法判断并填原因。</p>
+      <div id="review-evidence" hidden><h3>标注记录</h3><div id="vote-evidence"></div></div>
+      <form id="annotation-form">
+        <label>判定结果<select id="label-result"><option value="0">类别 0</option><option value="1">类别 1</option><option value="2">类别 2</option><option value="unknown">无法判断</option></select></label>
+        <label>理由<textarea id="label-reason" rows="3" placeholder="冲突仲裁或无法判断时必须填写"></textarea></label>
+        <label id="confidence-field">主观置信度（可选）<input id="confidence" type="number" min="0" max="1" step="0.05" placeholder="0 至 1"></label>
+        <button id="submit-label" class="primary" type="submit">提交标注</button>
+      </form>
+    </section>
+  </div>
+</section>
+</main>
+</body>
+</html>

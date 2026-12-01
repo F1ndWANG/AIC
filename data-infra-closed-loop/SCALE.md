@@ -1,111 +1,166 @@
-# 从本地闭环扩展到规模化部署
+# Data Infra 架构、操作契约与规模化边界
 
-| 能力 | 当前可运行路径 | 规模化验收条件 |
-| --- | --- | --- |
-| 视频接入 | FFprobe 探测首个视频流的前 900 个包，存原始字节和 SHA-256，提取时间戳统计 | 用实际编码、时长、VFR 和损坏文件矩阵测试；抽帧和近重复作为独立任务 |
-| 标注 | 多人投票、独立复核、冲突仲裁、冻结修订 | 接入真实身份、分派、权限和标注平台 |
-| 测试集 | 按模型运行固定成员摘要并记录独立结果 | 分离访问权限并限制模型选择过程对测试集的访问 |
-| 数据平面 | SQLite 与本地对象存储 | PostgreSQL 事务吞吐、对象存储并发、失败重试和恢复演练 |
-| 模型交付 | 本地验证、版本切换、回滚、反馈关联 | 业务模型、真实请求、灰度和成熟反馈窗口 |
+## 1. 逻辑分层
 
-视频特征包括中位帧间隔对应的速率、相对中位绝对离差、长间隔比例和非递增时间戳比例。它们量化时间戳节奏，无法识别固定帧率流中内容相同的重复帧。训练时应使用同一特征提取版本，并为同一原视频及其衍生版本配置相同的 group-id。对不可信媒体应在单独的受限工作进程中探测。
+| 层次 | 当前代码 | 数据和职责 |
+|---|---|---|
+| 接入 | core, bulk, video, service | 业务事件、稳定事件 ID、JSONL 持久化位点、媒体摘要 |
+| 数据平面 | storage, core | SQLite/PostgreSQL 元数据、文件/S3 内容寻址对象、原始视频 |
+| 质检与标注 | worker, core, annotation_view | 租约、隔离、个人权限、同轮投票、仲裁、无法判断 |
+| 数据版本 | core, models | 固定标签与特征协议、磁盘暂存、分片清单、成员索引 |
+| 模型 | core, models | 可复现基线、训练导出、可移植模型登记、评估和部署 |
+| 流程控制 | workflow, canary | 持久化阶段、恢复、审批、灰度随机化与验收 |
+| 观测与恢复 | drift, monitor, maintenance | 数据漂移、阈值告警、完整性对账、本地快照恢复 |
+| 工作台 | service, console | 运维、标注、独立复核三个界面，审计员 API 独立 |
 
-```sh
-python3 -m closedloop ingest-video clip.mp4 --event-id clip-001 --source device-a --group-id original-001 --event-time 2026-11-23T00:00:00Z
-python3 -m closedloop work
-python3 -m closedloop vote SAMPLE_ID 1 labeler-a 1
-python3 -m closedloop vote SAMPLE_ID 1 labeler-b 2
-python3 -m closedloop review SAMPLE_ID 1 reviewer-c --arbitration 2 --reason "复核确认"
-python3 -m closedloop test-report RUN_ID
+各生产业务应先确定 feature_schema（处理代码、配置、维度、语义）、任务标签规范和可信反馈源。当前系统支持同维数值特征的三分类模型。现成视频处理仅提供 PTS 时序统计和首段抽帧指纹，用于基础设施实例。
+
+## 2. 状态、幂等与时间
+
+- 接入事件 ID 对应不可变载荷；同 ID 不同摘要会拒绝。批量接入先写对象，再在一次元数据事务登记每个成员和任务。对象留存可能先于元数据登记，但读消费者只认发布索引。
+- `import-jsonl IMPORT_ID file --batch-size 100` 对完整文件 SHA-256 定位，逐批持久化字节位点、行数及事件数；位点和入库同事务。重复命令恢复未提交批次。文件内容改变必须使用新导入 ID，已存在事件仍按原 ID 幂等。
+- 质检任务 PENDING → RUNNING → SUCCEEDED / QUARANTINED。租约到期可重领，旧 token 无法完成。PostgreSQL 的领取使用 FOR UPDATE SKIP LOCKED，参考 [PostgreSQL 16 SELECT](https://www.postgresql.org/docs/16/sql-select.html)。SQLite 使用短写事务。
+- 业务 event_time、数据库 created 与 feedback.available_at 分开保留。选数排除截止时间后入库的事件、预测或标签。当前状态、数据许可和已发布划分也会影响当时可选范围；这不是任意历史时间的完全快照重放。
+- 业务反馈只作候选证据，标注需独立复核。标注修订不可覆盖，迟到的较小修订不会覆盖较大修订。无法判断以独立结果保存，不映射到负类。
+- 普通元数据写事务仍以 PostgreSQL advisory lock 串行，保护发布、权限、模型路由和协调器状态。耗时的内容写入、训练及模型读取已移到写锁之外。这仍是参考部署，热点发布事务和全局元数据锁需压测后进一步拆分。
+
+## 3. 数据版本和用途治理
+
+`usage` 支持 train_eval、eval_only、analysis_only、revoked，过期时间为带时区 ISO 8601。缺失字段在兼容模式中默认为 train_eval（仅用于旧数据和示例），设置 CLOSEDLOOP_REQUIRE_POLICY=1 后新事件必须明确用途。`restrict` 只允许缩小用途或提前过期时间。已发布版本保留历史；训练、数据导出、验证、模型部署和新推理会检查用途限制。禁止使用训练依赖的数据时，受影响模型的新推理也会被阻止。保留计划定位撤回数据和版本引用，不自动做不可逆的物理删除。
+
+新数据集冻结对象哈希、标注修订、类别、来源、同源组、原件摘要和特征协议。发布通过磁盘暂存对成员排序，单次元数据事务登记版本、成员索引和划分锁。超过 shard-size 的版本以不可变根清单引用小分片，训练逐页读取。默认阈值 1,000，可配置 1–10,000。历史 v1/v2 清单仍可读取。对于 v3，lineage 返回根清单（含分片哈希）；可以用 iter_members 分页读取成员。大生产表可进一步迁移至 Iceberg/Parquet 快照；当前根索引和最终元数据事务仍随成员规模增长。
+
+同一 group_id、相同特征字节摘要和媒体原件摘要不得跨训练/验证/测试划分。近重复筛查使用首段灰度 dHash 和分带候选检索，已发现候选由人工确认同源组。它尚不覆盖任意剪辑、镜头重排和全库近重复索引；不能当作零泄漏证明。历史旧版本的媒体划分锁未自动补写。
+
+## 4. 批量挖掘、标注和工作台接口
+
+候选池包括已复核错误（含高分错误）、反馈分歧、不确定分数、新来源覆盖、随机抽样。使用键集分页、有限扫描和有界抽样候选池，记录种子、截止时间、原因、参考版本、扫描规模和截断标记。置信分数未做业务校准，随机配额的入选概率没有估计，不能直接用候选集错误率推断总体风险。
+
+API 请求均使用 Authorization Bearer 凭证。POST 请求 body 为 JSON 对象，最多 1 MiB；批量事件最多 1,000。服务权限按角色分开，标注与复核使用个人身份，API 严格分派模式下只能查看和处理已分派轮次。
+
+| 接口 | 角色 | 参数 |
+|---|---|---|
+| POST /v1/events | writer | 事件对象 |
+| POST /v1/events/batch | writer | events 数组 |
+| POST /v1/predictions | inference | sample_id/request_id |
+| POST /v1/feedback | feedback | feedback_id/prediction_id/label/source/available_at |
+| POST /v1/samples | operator | after（可选） |
+| POST /v1/annotations/assign | operator | sample_id/revision/voters/reviewer |
+| GET /v1/annotations/tasks | annotator | 无 |
+| GET /v1/annotations/review-tasks | reviewer | 无 |
+| POST /v1/annotations/detail 或 review-detail | 对应人员 | sample_id/revision |
+| POST /v1/annotations/media 或 review-media | 对应人员 | sample_id/revision |
+| POST /v1/annotations/vote | annotator | sample_id/revision/label/reason/confidence |
+| POST /v1/annotations/review | reviewer | sample_id/revision/arbitration/reason/unresolved |
+| POST /v1/reports/holdout | auditor | run_id |
+| GET /v1/status、/v1/queue、/metrics | operator | 无 |
+| POST /v1/data/policy、/v1/data/restrict | operator | sample_id，限制时附 usage/reason/expires_at |
+
+label 为 0/1/2 或 null（弃权并记录原因）。confidence 为可选主观置信度，独立复核员可看各投票及原因；普通标注员不显示其他人的投票。复核先检查所有分派任务完成，冲突需仲裁理由；unresolved=true 保存无法验证的结果。只能访问本人分派证据；32 MiB 视频预览通过授权 API 和摘要校验。该方式适合短视频工作台，大对象浏览需接入实际 CDN/授权流媒体服务。直接数据库和可信 CLI 的权限需另行隔离。
+
+本机 /console 提供运维、标注和复核界面。访问令牌只在当前网页内存，不放入 URL 和持久化浏览器存储。OIDC、组织级身份治理和外部标注系统可按已有环境集成；目前不依赖这些系统。
+
+## 5. 协调器与在线灰度
+
+```mermaid
+flowchart TD
+ M["MINE"] --> A["ASSIGN / WAIT_LABELS"]
+ A --> P["PUBLISH"] --> T["TRAIN"] --> E["EVALUATE / COMPARE"]
+ E -->|通过| H["APPROVE_CANARY"] --> C["START / WAIT_CANARY"]
+ E -->|未通过| R["REJECTED"]
+ C -->|成熟且通过| Q["APPROVE_PROMOTION"] --> S["PROMOTE / SUCCEEDED"]
+ C -->|不足或回归| R
 ```
 
-复核后用现有 publish、train、evaluate、deploy 命令继续。测试集报告按运行保存，用于独立检查。当前 CLI 使用同一操作者权限，因此不具备盲测隔离。
+workflow 的配置绑定当前基线、参考发布、候选截止时间、各阶段业务 ID。创建相同 workflow ID 要求相同配置。多协调器共享数据库，领取、心跳续租、失效接管和阶段检查点持久化。训练、挖掘、离线评估、灰度和部署操作使用固定业务 ID；在副作用登记后检查点提交前中断时，恢复复用已有产物。运行失败有界退避，业务门禁拒绝与系统异常分开。过期 Worker 无法推进状态或晋升模型。停在人工标注或审批时不应占用执行资源。
 
-挖掘按截止时间过滤接入、预测和反馈，保留预测 ID、反馈 ID 及抽样池。该能力不构成历史快照重放，当前样本状态和已发布划分仍会影响结果。现有上传与候选扫描应在容量实测后改造为分批消费，JSONL CLI 已逐行读入但仍会收集结果 ID。
+运维可用 CLI workflow create/status/approve/cancel/serve/tick，或以下 API：
 
-规模化验收需要提供实际数据规模、峰值流量、延迟目标、存储与计算环境、保留策略及业务模型。当前版本尚未完成 PostgreSQL/S3 联合验收，也尚未接入调度、监控或灰度平台，也没有业务吞吐或容灾结论。
+| 接口 | 参数 |
+|---|---|
+| GET /v1/workflows | 最近 100 个工作流 |
+| POST /v1/workflows/create | workflow_id/configuration |
+| POST /v1/workflows/status | workflow_id |
+| POST /v1/workflows/approve | workflow_id/gate（canary 或 promotion）/note |
+| POST /v1/workflows/cancel | workflow_id |
+| GET /v1/experiments | 最近 100 个灰度 |
+| POST /v1/experiments/report | experiment_id |
+| POST /v1/experiments/promote 或 cancel | experiment_id |
 
-## PostgreSQL 与 S3 集成
+灰度只对离线门禁通过、基线未变的候选开放，固定同源 group_id 的分流。已发布划分中的样本不计入在线实验。每个独立组只统计首次有效预测，预先约定可信反馈源及成熟截止时间，冲突和缺失反馈计入覆盖率分母。按组记录两臂准确率、置信区间、差值、保守缺失标签界和内部预测 p95 时间；覆盖率、样本量和差值门禁不通过时停止实验、保留正式基线。
 
-安装 `python3 -m pip install -r requirements-infra.txt`。不设置环境变量时继续使用 SQLite 和本地对象目录。
+置信区间采用 Wilson 区间及两独立比例差的 Newcombe 形式；假设随机化分组独立，实际业务仍需检查组间干扰、反馈缺失机制和统计功效。观察窗口内可取消实验；晋升前重新验证用途与活动基线。晋升后回滚可恢复上一正式部署。请求 ID 的重复推理返回原记录，不会因版本切换重新归因。
 
-- `CLOSEDLOOP_POSTGRES_DSN` 指向本项目专用数据库。进程启动时创建所需表与索引。各写事务通过 PostgreSQL 事务级 advisory lock 串行，保留本地事务语义。跨进程可用性和吞吐需要实测，后续可将热点拆为行级锁或分区任务队列。
-- `CLOSEDLOOP_S3_BUCKET` 指向事先创建的桶，通过 SDK 的凭证链配置访问。可配置 `CLOSEDLOOP_S3_PREFIX` 和 `CLOSEDLOOP_S3_ENDPOINT`。服务端必须支持条件 PUT，读取时应用仍核对 SHA-256。
-- PostgreSQL 和 S3 可以分别启用。启用 S3 后，特征、数据清单、报告和模型对象写入桶，视频原件也写入桶内的 media/ 前缀。
-- 开关后使用独立的数据库和对象前缀做集成演示。现有 SQLite 历史需要显式迁移，配置开关不会复制数据。节点需使用一致的存储配置。
-- `python3 -m closedloop work --limit 100` 可作为定时任务的单次处理入口。任务租约仍由元数据仓库管理。
+## 6. 模型接入与评估
 
-在独立数据库和空对象前缀上运行 `python3 -m closedloop demo`，然后运行 `status` 和 `lineage request-0`，可覆盖版本发布、训练门禁、预测反馈和回滚。当前环境没有 PostgreSQL 服务，尚未执行真实后端联合验收。
+默认内置最近质心模型流式估计训练均值，验证集在门禁独立计算，训练过程不读取测试成员特征。只有 auditor API 或可信运行环境的 test-report 命令执行正式测试报告。
 
-## 内部 API 与持续 Worker
+外部训练器使用以下接口：
 
-在共享元数据及对象配置下分别运行 `python3 -m closedloop.service` 和
-`python3 -m closedloop.worker --batch 100 --poll 2`。API 自带的开发服务器监听环回地址；
-跨机器部署使用 WSGI 容器加载 `create_app`，并由内部网关提供 TLS 和限流。
-每个启用的角色使用独立随机令牌，最少 32 字节。
+```bash
+python3 -m closedloop export-dataset RELEASE train train.jsonl
+python3 -m closedloop export-dataset RELEASE validation validation.jsonl
+python3 -m closedloop register-model RUN_ID RELEASE model.json
+```
 
-| 路径 | 令牌环境变量 | 请求参数 |
-| --- | --- | --- |
-| POST /v1/events | CLOSEDLOOP_TOKEN_WRITER | 与 JSONL 接入事件相同 |
-| POST /v1/predictions | CLOSEDLOOP_TOKEN_INFERENCE | sample_id、request_id |
-| POST /v1/feedback | CLOSEDLOOP_TOKEN_FEEDBACK | feedback_id、prediction_id、label、source、available_at |
-| GET /v1/queue | CLOSEDLOOP_TOKEN_OPERATOR | 返回待执行、过期租约、隔离任务数 |
-| GET /v1/status | CLOSEDLOOP_TOKEN_OPERATOR | 返回实体数量和活动模型 |
+model.json 当前支持安全可移植三分类线性模型格式：
 
-请求使用 `Authorization: Bearer <token>`，POST 使用 JSON。
-`/healthz` 仅表示进程存活。Worker 支持正常退出以及异常退避，过期租约可由后续 Worker 回收。
-可由外部监控系统轮询队列指标设置告警。标注操作仍使用现有 CLI。
+```json
+{
+  "algorithm": "linear_softmax_v1",
+  "manifest_hash": "<导入结果中的实际摘要>",
+  "feature_schema": "<训练协议>",
+  "weights": [[0.1,0.2],[0.3,0.4],[0.5,0.6]],
+  "bias": [0.1,0.2,0.3],
+  "provenance": {"code_ref":"git-commit","environment":"container-digest","configuration":{"epochs":10}}
+}
+```
 
-### 漂移与可重复验收
+登记计算独立验证指标，校验维度、有限数值、数据清单摘要；来源字段由可信外部训练器提供，不能自行证明训练真实性。导入后走相同 evaluate、deploy / canary-start 流程。复杂深度模型需实现明确的安全推理协议和训练平台适配；当前不加载任意可执行序列化模型。修复错误训练标签时可用指定修订发布新版本，比较时需声明是标签修订实验；自动增量工作流要求基线训练成员和验证标签不变。
 
-`python3 -m closedloop drift-report RELEASE --start ISO_START --end ISO_END`
-将冻结训练成员与时间窗内最近的 READY 样本逐维比较。报告保存样本 ID、阈值、样本数、
-维度不匹配数量和 Jensen–Shannon 散度。样本不足会单独返回状态，不会作为正常样本量判断。
-应选取特征定义一致的数据。此检查可发现分布变化，不能判断模型性能降级，也不会触发训练或发布。
+## 7. 部署、扩展与监控
 
-`python3 -m closedloop.acceptance --workers 4 --events 100`
-验证回流改善、模型回滚、并发 Worker 完成数和过期租约接管，并报告本次任务队列处理速度。
-配置 PostgreSQL 和 S3 后加 `--external`，仅在专用空数据库及专用桶前缀运行。
-外部运行会保留测试数据，脚本不会清除数据库或对象。该测量只针对合成小任务，不涵盖 API 延迟、真实媒体加工或生产容量。
+本地依赖 Python 3.9+。Dockerfile 提供 Python 3.12、FFmpeg、PostgreSQL/S3 SDK 和 Gunicorn。
+生成开发配置（已有文件会拒绝覆盖），然后运行 Compose：
 
-### 视频原件与近重复筛查
+```bash
+python3 -m closedloop.devconfig
+docker compose up -d --build --scale worker=4
+docker compose logs coordinator
+docker compose exec -T worker python -m closedloop --root /runtime status
+```
 
-启用 S3 后，`ingest-video` 将原件流式写入 `media/<sha256>`，使用条件写入及摘要校验。
-当前采用单次 PUT，适用于服务端允许的单对象大小。既有本地原件需另行迁移。
+开发 Compose 共享一个 PostgreSQL 数据库和对象卷，提供 API、协调器、持续 Worker、monitor。多主机使用同一对象存储而非各自主机盘，所有节点配置一致。生产密码与身份凭证从已有密钥管理系统注入；开发 .env 仅用于本机。配置项：
 
-接入时加 `--fingerprint`，对视频开头每秒取一帧，最多八帧，计算灰度 dHash。
-`python3 -m closedloop near-duplicates --limit 500` 在最近的样本窗口中输出候选对，
-供人工确认并统一同源分组，结果不会自动合并。取样位置偏移、裁剪和低纹理画面
-都会影响召回或误报。新发布同时检查原件摘要，避免同一文件以不同 group_id
-进入不同划分。旧版清单的媒体划分锁不会自动回填。
+| 环境变量 | 内容 |
+|---|---|
+| CLOSEDLOOP_POSTGRES_DSN | 专用数据库 DSN；缺省使用 SQLite |
+| CLOSEDLOOP_S3_BUCKET | 预创建桶；缺省使用本地对象目录 |
+| CLOSEDLOOP_S3_ENDPOINT / PREFIX | 自定义 S3 兼容端点与项目隔离前缀 |
+| AWS_DEFAULT_REGION / SDK 凭证链 | S3 凭证配置 |
+| CLOSEDLOOP_TOKEN_* | writer、inference、feedback、operator、auditor 独立凭证 |
+| CLOSEDLOOP_IDENTITIES_FILE 或 IDENTITIES_JSON | 标注个人 ID → role/token |
+| CLOSEDLOOP_REQUIRE_ASSIGNMENTS | 服务工厂默认 1 |
+| CLOSEDLOOP_REQUIRE_POLICY | 严格数据用途要求，开发示例默认 0 |
 
-### 标注人员身份和队列告警
+S3 对象使用条件 PUT 防止覆盖，读取校验摘要。视频以流式单次 PUT 保存原件，受对象服务单次写入大小限制；超大对象需使用经过验证的 multipart 方案。/healthz 是进程存活，/readyz 检查数据库与 S3 桶访问。API 端口开发模式绑定本机，跨主机服务需内部 TLS 网关、限流、网络隔离和密钥轮换。数据库连接与全局写锁需要按负载调优。
 
-`closedloop.service --identities-file /secure/identities.json` 支持独立标注人员与复核人员凭证。
-文件以人员 ID 为键，值包含 role（annotator 或 reviewer）与独立随机 token（至少 32 字节）。
-该文件由部署方配置，不提交仓库。使用现有 Bearer 请求方式：
+monitor --watch 周期记录队列阈值及告警 JSON，/metrics 提供 Prometheus 格式。ops/prometheus-alerts.yaml 可交给实际 Prometheus，设置 operator 凭证抓取 /metrics，集成现有告警路由。容器日志不等于业务通知交付。
 
-- POST /v1/annotations/vote：sample_id、revision、label，投票者由服务确定。
-- POST /v1/annotations/review：sample_id、revision、可选 arbitration 和 reason，
-  复核者由服务确定。原有独立复核和冲突仲裁规则仍生效。
+扩展容量时应以实测决定：
+- 原件总存储 = 累积日新增对象字节量 × 保留天数 × 副本或纠删码开销。
+- 峰值处理资源由峰值事件率、每任务计算时长、失败重试和目标延迟确定。
+- 热路径避免把媒体字节放入数据库，对高频元数据使用联合索引，以不可变分片供训练顺序读取。
+- 已达到单库锁、表规模、历史扫描或对象请求瓶颈时，再按需求引入分区/独立事件流、大数据处理引擎、湖仓和特征存储。Kafka / Flink / Iceberg / Feast / MLflow / Label Studio 在调研中是可选技术路径，本项目未声称已经部署它们。
 
-这提供 API 级身份与角色控制，尚未实现任务分派、标注网页或统一身份提供商。
-直接使用数据库或可信操作员 CLI 可绕过 API，生产环境应限制这些入口。
+## 8. 验收、完整性与恢复
 
-`python3 -m closedloop.monitor --max-pending 1000 --max-expired 0 --max-quarantined 10`
-输出队列 JSON、记录审计事件、超过阈值时退出码为 1。可接入已有周期调度系统，
-由外部平台负责通知、聚合和告警恢复。数据库连接异常会以非零状态退出。
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m closedloop.integration --events 10000 --skip-video
+python3 -m closedloop.maintenance integrity
+```
 
-### 标注分派与容器运行
+配置好专用空 PostgreSQL 数据库以及 S3 桶后，显式 `python3 -m closedloop.integration --external --events 200`，验证实际后端与 FFmpeg。该命令会在测试数据库保留合成数据，不清除已存在资源。CI 定义见仓库 .github/workflows/data-infra-ci.yml（若存在），其中 Compose smoke 通过真实 HTTP 调用，外部后端任务使用隔离的测试容器。
 
-服务带 `--require-assignments` 时，每一轮 API 投票和复核必须先由 operator 分派：
-
-- POST /v1/annotations/assign：sample_id、revision、voters（至少两名已配置的标注者）、reviewer（独立复核人）。
-- GET /v1/annotations/tasks 和 GET /v1/annotations/review-tasks：分别返回调用者待办（最多 100 条）。
-- 指定投票人全部投票后才能复核。同一轮分派不可修改，变更需创建新修订轮次。可信 CLI 仍保留导入标签能力。
-
-Dockerfile 内含 FFmpeg 和外部存储依赖。Compose 定义 PostgreSQL 持久化数据库与持续 Worker，
-支持 `docker compose up -d --scale worker=4`，以及 `docker compose exec worker python -m closedloop --root /runtime status`。
-启动前配置独立 `CLOSEDLOOP_DB_PASSWORD`（URL 安全字符），可选外部 S3 桶、端点及 SDK 凭证。
-单机共享文件卷适合开发，跨机器需共享对象存储。Compose 当前提供数据库和 Worker，
-API 可单独部署在内部服务网关后。运行环境没有 Docker，容器启动及外部后端仍待联合验证。
+integrity 核查事件与样本、样本与质检任务、对象摘要、原件摘要、标签修订和清单索引。生产写入期间结果不是单时点视图，大型全量核查建议在一致快照上运行。maintenance backup/restore 提供 SQLite + 本地对象的一致快照与校验恢复。PostgreSQL/S3 的实际备份策略（PITR、版本、保留与跨区域恢复）要与用户拥有的基础设施配合完成故障演练。实际 RPO/RTO 和生产容量不从本地测试推算。

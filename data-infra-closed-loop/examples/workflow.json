@@ -1,0 +1,21 @@
+{
+  "budget": 30,
+  "seed": 42,
+  "max_scan": 100000,
+  "voters": ["alice", "bob"],
+  "reviewer": "carol",
+  "min_accuracy": 0.7,
+  "max_regression": 0.0,
+  "auto_canary": false,
+  "auto_promote": false,
+  "experiment": {
+    "candidate_bps": 1000,
+    "duration_seconds": 3600,
+    "maturity_seconds": 3600,
+    "feedback_source": "reviewed_business_feedback",
+    "min_units": 100,
+    "min_coverage": 0.9,
+    "min_improvement": 0,
+    "max_regression": 0.02
+  }
+}

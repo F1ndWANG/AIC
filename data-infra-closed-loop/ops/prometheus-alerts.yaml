@@ -1,0 +1,31 @@
+groups:
+  - name: closedloop
+    rules:
+      - alert: ClosedLoopPendingBacklog
+        expr: closedloop_jobs{state="pending"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Data quality tasks are accumulating"
+      - alert: ClosedLoopExpiredLease
+        expr: closedloop_expired_leases > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "One or more leases have expired"
+      - alert: ClosedLoopQuarantine
+        expr: closedloop_jobs{state="quarantined"} > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Quarantine inventory exceeds the example threshold"
+      - alert: ClosedLoopScrapeUnavailable
+        expr: up{job="closedloop"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cannot scrape the closed loop service"

@@ -6,19 +6,30 @@ class Postgres:
     """Match the transaction boundaries of the SQLite metadata implementation."""
 
     def __init__(self, dsn, schema):
+        import hashlib
         import psycopg
         from psycopg.pq import TransactionStatus
         from psycopg.rows import dict_row
 
         self.idle = TransactionStatus.IDLE
         self.connection = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
+        version = hashlib.sha256(("pg-adapter-v2:" + schema).encode()).hexdigest()
         try:
+            try:
+                ready = self.connection.execute("SELECT version FROM closedloop_schema WHERE version=%s", (version,)).fetchone()
+            except psycopg.errors.UndefinedTable:
+                ready = None
+            if ready:
+                return
             with self:
-                for statement in schema.split(";"):
-                    if statement.strip() and not statement.strip().startswith("PRAGMA"):
-                        self.execute(statement.replace("INTEGER PRIMARY KEY AUTOINCREMENT",
-                                                       "BIGSERIAL PRIMARY KEY")
-                                     .replace("lease_until REAL", "lease_until DOUBLE PRECISION"))
+                self.execute("CREATE TABLE IF NOT EXISTS closedloop_schema(version TEXT PRIMARY KEY)")
+                if not self.execute("SELECT version FROM closedloop_schema WHERE version=?", (version,)).fetchone():
+                    for statement in schema.split(";"):
+                        if statement.strip() and not statement.strip().startswith("PRAGMA"):
+                            self.execute(statement.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+                                         .replace("lease_until REAL", "lease_until DOUBLE PRECISION")
+                                         .replace("next_at REAL", "next_at DOUBLE PRECISION"))
+                    self.execute("INSERT INTO closedloop_schema VALUES(?) ON CONFLICT DO NOTHING", (version,))
         except Exception:
             self.close()
             raise
@@ -35,6 +46,9 @@ class Postgres:
                 raise
             return
         return self.connection.execute(sql.replace("?", "%s"), parameters)
+
+    def begin_queue(self):
+        self.connection.execute("BEGIN")
 
     def __enter__(self):
         self.execute("BEGIN IMMEDIATE")
@@ -119,3 +133,16 @@ class S3Objects:
             if actual.hexdigest() != digest:
                 raise OSError("Existing media failed SHA-256 verification") from exc
         return "s3://" + self.bucket + "/" + key
+
+    def read_media(self, digest, max_bytes):
+        response = self.client.get_object(Bucket=self.bucket, Key=self.prefix + "media/" + digest)
+        body = response["Body"]
+        try:
+            if response["ContentLength"] > max_bytes:
+                raise ValueError("Preview exceeds the configured size limit")
+            data = body.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError("Preview exceeds the configured size limit")
+            return data
+        finally:
+            body.close()

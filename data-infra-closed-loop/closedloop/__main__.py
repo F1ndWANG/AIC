@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from .core import Loop, LoopError
 from .demo import run
+from . import canary, models
+from .bulk import import_jsonl
 from .drift import report as drift_report
 from .video import ingest_video, near_duplicates
 
@@ -18,8 +20,14 @@ def main():
     p = sub.add_parser("work")
     p.add_argument("--limit", type=int)
     p = sub.add_parser("ingest"); p.add_argument("file", help="JSONL 事件文件")
+    p = sub.add_parser("import-jsonl")
+    p.add_argument("import_id")
+    p.add_argument("file")
+    p.add_argument("--batch-size", type=int, default=100)
     p = sub.add_parser("ingest-video")
     p.add_argument("--fingerprint", action="store_true")
+    p.add_argument("--usage", choices=("train_eval","eval_only","analysis_only","revoked"))
+    p.add_argument("--expires-at")
     p.add_argument("file")
     for field in ("event-id", "source", "group-id", "event-time"):
         p.add_argument("--" + field, required=True)
@@ -32,6 +40,20 @@ def main():
     p.add_argument("--limit", type=int, default=1000)
     p.add_argument("--minimum", type=int, default=30)
     p.add_argument("--threshold", type=float, default=.15)
+    p = sub.add_parser("policy")
+    p.add_argument("sample_id")
+    p = sub.add_parser("restrict")
+    p.add_argument("sample_id")
+    p.add_argument("usage", choices=("train_eval","eval_only","analysis_only","revoked"))
+    p.add_argument("--reason", required=True)
+    p.add_argument("--expires-at")
+    p = sub.add_parser("canary-start")
+    p.add_argument("experiment_id")
+    p.add_argument("evaluation_id")
+    p.add_argument("config", help="JSON canary configuration")
+    for operation in ("canary-status", "canary-finish", "canary-promote", "canary-cancel"):
+        p = sub.add_parser(operation)
+        p.add_argument("experiment_id")
     p = sub.add_parser("test-report")
     p.add_argument("run_id")
     p = sub.add_parser("retry"); p.add_argument("sample_id")
@@ -50,7 +72,19 @@ def main():
     p.add_argument("reviewer")
     p.add_argument("--arbitration", type=int)
     p.add_argument("--reason")
-    p = sub.add_parser("publish"); p.add_argument("release_id"); p.add_argument("members", help="JSON 成员数组")
+    p = sub.add_parser("publish")
+    p.add_argument("release_id")
+    p.add_argument("members", help="JSON 成员数组，或使用 --jsonl 流式读取")
+    p.add_argument("--jsonl", action="store_true")
+    p.add_argument("--shard-size", type=int, default=1000)
+    p = sub.add_parser("export-dataset")
+    p.add_argument("release_id")
+    p.add_argument("split", choices=("train", "validation"))
+    p.add_argument("destination")
+    p = sub.add_parser("register-model")
+    p.add_argument("run_id")
+    p.add_argument("release_id")
+    p.add_argument("artifact")
     p = sub.add_parser("train"); p.add_argument("release_id")
     p = sub.add_parser("evaluate"); p.add_argument("run_id")
     p.add_argument("--min-accuracy", type=float, default=0.7)
@@ -81,20 +115,36 @@ def main():
                             result.append(loop.ingest(json.loads(line)))
                         except (LoopError, ValueError) as exc:
                             raise LoopError(f"第 {number} 行: {exc}；此前成功行已提交，可幂等重放") from exc
+        elif c == "import-jsonl": result = import_jsonl(loop, args.import_id, args.file, args.batch_size)
         elif c == "ingest-video":
-            result = ingest_video(loop, args.file, args.event_id, args.source, args.group_id, args.event_time, args.fingerprint)
+            result = ingest_video(loop, args.file, args.event_id, args.source, args.group_id, args.event_time, args.fingerprint, args.usage, args.expires_at)
         elif c == "near-duplicates":
             result = near_duplicates(loop, args.limit)
         elif c == "drift-report":
             result = drift_report(loop, args.release_id, args.start, args.end,
                                   args.limit, args.minimum, args.threshold)
+        elif c == "policy": result = loop.policy(args.sample_id)
+        elif c == "restrict": result = loop.restrict(args.sample_id, args.usage, args.reason, args.expires_at)
+        elif c == "canary-start":
+            result = canary.start(loop, args.experiment_id, args.evaluation_id, **json.loads(Path(args.config).read_text()))
+        elif c == "canary-status": result = loop.row("experiments", args.experiment_id)
+        elif c == "canary-finish": result = canary.finish(loop, args.experiment_id)
+        elif c == "canary-promote": result = canary.promote(loop, args.experiment_id)
+        elif c == "canary-cancel": result = canary.cancel(loop, args.experiment_id)
         elif c == "test-report":
             result = loop.test_report(args.run_id)
         elif c == "retry": result = loop.retry(args.sample_id)
         elif c == "annotate": result = loop.annotate(args.sample_id, args.revision, args.label, args.author, args.reviewer)
         elif c == "vote": result = loop.vote(args.sample_id, args.revision, args.voter, args.label)
         elif c == "review": result = loop.review(args.sample_id, args.revision, args.reviewer, args.arbitration, args.reason)
-        elif c == "publish": result = loop.publish(args.release_id, json.loads(Path(args.members).read_text(encoding="utf-8")))
+        elif c == "publish":
+            if args.jsonl:
+                with Path(args.members).open(encoding="utf-8") as stream:
+                    result = loop.publish(args.release_id, (json.loads(line) for line in stream if line.strip()), args.shard_size)
+            else:
+                result = loop.publish(args.release_id, json.loads(Path(args.members).read_text(encoding="utf-8")), args.shard_size)
+        elif c == "export-dataset": result = models.export_dataset(loop, args.release_id, args.split, args.destination)
+        elif c == "register-model": result = models.register_linear(loop, args.run_id, args.release_id, json.loads(Path(args.artifact).read_text(encoding="utf-8")))
         elif c == "train": result = loop.train(args.release_id)
         elif c == "evaluate": result = loop.evaluate(args.run_id, args.min_accuracy, args.max_regression)
         elif c == "deploy": result = loop.deploy(args.evaluation_id)

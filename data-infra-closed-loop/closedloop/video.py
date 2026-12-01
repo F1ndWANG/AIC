@@ -67,7 +67,7 @@ def fingerprint_video(path):
     return [frame_hash(decoded[i:i + 72]) for i in range(0, len(decoded), 72)]
 
 
-def ingest_video(loop, path, event_id, source, group_id, event_time, fingerprint=False):
+def ingest_video(loop, path, event_id, source, group_id, event_time, fingerprint=False, usage=None, expires_at=None):
     probe = shutil.which("ffprobe")
     if probe is None:
         raise LoopError("视频接入需要在 PATH 中安装 ffprobe")
@@ -102,6 +102,10 @@ def ingest_video(loop, path, event_id, source, group_id, event_time, fingerprint
         }
         if hashes:
             event["video_dhash_v1"] = hashes
+        if usage is not None:
+            event["usage"] = usage
+        if expires_at is not None:
+            event["expires_at"] = expires_at
         if loop.remote_objects:
             with staged.open("rb") as stream:
                 loop.remote_objects.write_media(key, stream)
