@@ -153,14 +153,24 @@ jobs:
           for attempt in $(seq 1 45); do
             if docker compose --profile scale exec -T --index 1 stream python - <<'PYTHON'
           import json
+          from confluent_kafka.admin import AdminClient
           from closedloop.core import Loop
+          from closedloop.stream import kafka_config
+          group_id = 'closedloop.dev_events'
+          admin = AdminClient(kafka_config())
+          group = admin.describe_consumer_groups([group_id], request_timeout=5)[group_id].result(timeout=7)
+          assignments = [
+              sorted(part.partition for part in (member.assignment.topic_partitions or []) if part.topic == 'closedloop.events')
+              for member in group.members
+          ]
+          partitions = sorted(partition for member_partitions in assignments for partition in member_partitions)
           loop = Loop('/runtime')
           try:
-              summary = loop.db.execute('SELECT COUNT(DISTINCT owner_token) AS owners, SUM(accepted_count) AS accepted FROM stream_partitions WHERE stream_id=?', ('dev_events',)).fetchone()
-              owners = summary['owners']
+              summary = loop.db.execute('SELECT COUNT(owner_token) AS owned_partitions, SUM(accepted_count) AS accepted FROM stream_partitions WHERE stream_id=?', ('dev_events',)).fetchone()
               accepted = int(summary['accepted'] or 0)
-              print(json.dumps({'owners': owners, 'accepted': accepted}))
-              if owners != 2 or accepted != 16:
+              print(json.dumps({'consumer_members': len(assignments), 'assignments': assignments,
+                                'owned_partitions': summary['owned_partitions'], 'accepted': accepted}))
+              if len(assignments) != 2 or not all(assignments) or partitions != [0, 1, 2, 3] or summary['owned_partitions'] != 4 or accepted != 16:
                   raise SystemExit(1)
           finally:
               loop.close()
