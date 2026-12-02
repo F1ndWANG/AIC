@@ -1,0 +1,76 @@
+# Kafka 接入与 Iceberg 数据发布
+
+Kafka 消费者复用数据契约、质检 Worker、标注和发布流程。已冻结的数据集可发布成按 `split` 分区的 Iceberg 表，供外部训练系统按快照读取。
+
+```mermaid
+flowchart TD
+    K["Kafka 分区"] --> C["消费批次"]
+    C --> O["对象归档"]
+    C --> D["接入与位点事务"]
+    O --> D
+    D --> A["Kafka offset 确认"]
+    D --> Q["质检与标注"]
+    Q --> R["冻结版本"]
+    R --> L["Iceberg 快照"]
+```
+
+## 启动开发环境
+
+在项目目录下生成开发环境文件后启动 `scale` 配置。已有 `.env` 可直接使用。
+
+```bash
+python3 -m closedloop.devconfig
+docker compose --profile scale up -d --build --scale worker=2 --scale stream=2
+docker compose --profile scale exec -T --index 1 stream \
+  python -m closedloop.stream publish-jsonl --topic closedloop.events - < examples/events.jsonl
+docker compose --profile scale exec -T --index 1 stream \
+  python -m closedloop.stream --root /runtime status --stream-id dev_events
+```
+
+开发 broker 使用 Apache Kafka 4.0.2、4 个输入分区和持久化卷，监听 Compose 内网。消费者并发上限受分区数量限制。容器外可通过 `INCLUDE_SCALE=1` 构建独立镜像，或在 Python 3.12 环境安装 `requirements-infra.txt` 与 `requirements-scale.txt`。 [Apache Kafka Docker](https://kafka.apache.org/40/getting-started/docker/)
+
+## 接入与恢复
+
+| 环节 | 处理规则 |
+|---|---|
+| 来源绑定 | `stream_id` 绑定 Kafka cluster ID、topic UUID 与启动策略。消费者组为 `closedloop.<stream_id>`，同组实例共享元数据库与对象命名空间。 |
+| Topic 契约 | 专用追加 topic 使用 `cleanup.policy=delete`。消费者使用 `read_committed`，具备读取、组协调及集群、topic、配置查询权限。 |
+| 原始记录 | 保存 Kafka key 和 value 的原始字节及摘要。回执记录分区、offset、处理结果和样本 ID。 |
+| 数据拒绝 | JSON 无效、冲突事件 ID、tombstone 和严格模式下未知契约保留在拒绝账本。状态接口只显示失败码与摘要。 |
+| 消费位点 | 接入、回执和下一 offset 同事务提交。Kafka 确认在数据库提交之后执行。分配变更会更新所有权令牌。 |
+| 恢复 | 使用元数据库位点和 broker 水位恢复。历史已过期、日志截断或 topic 身份变化时停止提交。新流可显式使用 `--allow-retained-start` 建立新起点。 |
+
+`gap_offsets` 记录 Kafka offset 间隔。`read_committed` 能跳过事务控制记录及已中止事务的消息。按分区检查 `next_offset`、broker 水位和拒绝账本以定位欠账。对象或数据库写入故障保留原有位点。单条 key/value 总上限为 2 MiB，批次事务按 16 MiB 分组。 [Kafka Python 消费者文档](https://docs.confluent.io/kafka-clients/python/current/index.html) · [Kafka topic 配置](https://kafka.apache.org/40/generated/topic_config.html)
+
+为真实集群配置 `CLOSEDLOOP_POSTGRES_DSN`、共享对象存储以及 `CLOSEDLOOP_KAFKA_BOOTSTRAP`。TLS 和 SASL 可通过 `CLOSEDLOOP_KAFKA_SECURITY_JSON` 传入 `security.protocol`、`sasl.mechanisms`、`sasl.username`、`sasl.password` 及 TLS 文件路径。使用稳定 ID 启动和检查消费进度。
+
+```bash
+python -m closedloop.stream --root runtime/business consume \
+  --stream-id business_events --topic business.events --batch-size 100
+python -m closedloop.stream --root runtime/business rejections business_events --partition 0 --start 0
+python -m closedloop.stream --root runtime/business replay business_events \
+  --partition 0 --start 0 --end 100 --to-topic business.events.replay
+```
+
+重放区间左闭右开，目标 topic 需预建。重放逐条核对原始摘要和当前数据用途，限定为策略未收紧且允许训练的已接受记录。新 topic 保留原 key/value，数据库继续以 `event_id` 幂等。重放失败后可重复执行相同区间，目标 topic 可能收到重复投递，样本实体保持幂等。
+
+## 发布训练数据
+
+本地开发可以用 SQLite catalog 和本地 warehouse 查看真实 Iceberg 元数据与 Parquet 文件。
+
+```bash
+python3.12 -m pip install -r requirements-scale.txt
+python3.12 -m closedloop --root runtime/lake-demo demo
+python3.12 -m closedloop.lake --root runtime/lake-demo publish dataset_initial
+python3.12 -m closedloop.lake --root runtime/lake-demo verify dataset_initial
+```
+
+使用已配置的 PyIceberg catalog 时指定 `--catalog NAME`。发布关联原始 release manifest、特征契约、标注修订、质量证据和 Iceberg 表 UUID。提交过程中批量生成 Parquet，从单次 catalog 提交公开表。回执记录最后一个快照 ID，后续校验逐成员比较源数据和该快照。`verify` 检查训练、验证成员的完整性、重复、篡改与跨划分泄漏。test 集始终保留在闭环系统内。 [PyIceberg API](https://py.iceberg.apache.org/api/) · [PyIceberg catalog 配置](https://py.iceberg.apache.org/configuration/)
+
+数据库回执写入故障可通过重新执行 `publish` 恢复。它验证既有 Iceberg 快照并登记回执。逻辑快照包含 Kafka 原始记录、位点及 Iceberg 发布回执，外部 warehouse 与 catalog 由部署方维护。直接访问 warehouse 的客户端需遵循相同数据授权和留存策略。业务撤回后，闭环的发布验证与重放入口会拒绝对应数据，外部副本需按 warehouse 治理流程同步处理。
+
+恢复环境重新分配消费者所有权。迁移同一个消费组时，应先停旧环境的消费者，再让新环境使用恢复出的元数据库和共享对象存储。
+
+## 验收范围
+
+GitHub Actions 使用临时 Kafka、PostgreSQL、S3 兼容存储及独立的 PostgreSQL Iceberg catalog。镜像中的 `closedloop.scale_acceptance` 验证并发批接入、真实退出后的 Kafka 恢复、原始字节重放、Iceberg 入仓与回读、丢失回执的恢复、撤回控制和逻辑快照恢复。容量验收需针对业务消息大小、分区数、对象存储写入和 broker 副本配置重新测量。 [Data Infra CI](https://github.com/F1ndWANG/AIC/actions/workflows/data-infra-ci.yml)

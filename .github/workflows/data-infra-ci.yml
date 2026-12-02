@@ -114,6 +114,13 @@ jobs:
             -e CLOSEDLOOP_KAFKA_BOOTSTRAP -e CLOSEDLOOP_ICEBERG_CATALOG_URI \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
             closedloop-acceptance python -m closedloop.scale_acceptance
+      - name: Publish and verify Iceberg through the local catalog CLI
+        run: |
+          docker run --rm closedloop-acceptance sh -ec '
+            python -m closedloop --root /tmp/lake-cli-demo demo > /tmp/lake-demo-report.json
+            python -m closedloop.lake --root /tmp/lake-cli-demo publish dataset_initial --batch-rows 8
+            python -m closedloop.lake --root /tmp/lake-cli-demo verify dataset_initial
+          '
       - if: failure()
         run: |
           docker logs --tail=100 closedloop-s3 || true
@@ -134,16 +141,29 @@ jobs:
       - name: Exercise the reusable Compose Kafka profile
         timeout-minutes: 7
         run: |
-          docker compose --profile scale up --build -d kafka kafka-init stream
-          python - <<'PYTHON' | docker compose --profile scale exec -T stream python -m closedloop.stream publish-jsonl --topic closedloop.events -
+          docker compose --profile scale up --build -d --scale stream=2 kafka kafka-init stream
+          python - <<'PYTHON' | docker compose --profile scale exec -T --index 1 stream python -m closedloop.stream publish-jsonl --topic closedloop.events -
           import json
           from closedloop.core import now
-          print(json.dumps({"event_id":"compose-kafka-fixture","group_id":"compose-kafka-fixture",
-                            "source":"compose","event_time":now(),"usage":"train_eval","features":[5,6]}))
+          for index in range(16):
+              event_id = f"compose-kafka-fixture-{index}"
+              print(json.dumps({"event_id":event_id,"group_id":event_id,"source":"compose",
+                                "event_time":now(),"usage":"train_eval","features":[5,index]}))
           PYTHON
           for attempt in $(seq 1 45); do
-            if docker compose --profile scale exec -T stream python -m closedloop.stream --root /runtime status --stream-id dev_events | \
-              python -c 'import json,sys; sources=json.load(sys.stdin); sys.exit(not (sources and sum(p["accepted_count"] for p in sources[0]["partitions"])==1))'; then
+            if docker compose --profile scale exec -T --index 1 stream python - <<'PYTHON'
+          import json
+          from closedloop.core import Loop
+          loop = Loop('/runtime')
+          try:
+              summary = loop.db.execute('SELECT COUNT(DISTINCT owner_token) AS owners, SUM(accepted_count) AS accepted FROM stream_partitions WHERE stream_id=?', ('dev_events',)).fetchone()
+              print(json.dumps(dict(summary)))
+              if summary['owners'] != 2 or summary['accepted'] != 16:
+                  raise SystemExit(1)
+          finally:
+              loop.close()
+          PYTHON
+            then
               exit 0
             fi
             sleep 2

@@ -1,6 +1,20 @@
 # Data Infra 验证记录
 
-## 最新本地验收（2026-12-01）
+## Kafka 与 Iceberg 验收（2026-12-02）
+
+| 项目 | 结果 |
+|---|---|
+| 本地 unittest | 50 项通过，包含 Kafka 位点、分区所有权、账本、存储异常及归档恢复测试 |
+| Kafka 4.0.2 联合运行 | 3 个分区处理 35 条消息，30 个唯一事件，4 条拒绝记录，冲突和重复样本隔离通过 |
+| 实际进程退出 | PostgreSQL 已落账、Kafka offset 尚未确认的窗口退出，重启从数据库位点接续 |
+| Kafka 重放 | 3 条有效记录按 key/value 原字节迁至独立 topic，唯一事件数保持不变 |
+| Iceberg 训练快照 | PostgreSQL SQL Catalog，S3 兼容仓库，7 个 Parquet 文件，训练 18 条、验证 6 条，保留测试集隔离通过 |
+| Iceberg 回执恢复 | catalog 提交后模拟回执中断，复跑核对内容并登记相同快照 |
+| 逻辑快照 | 33 张表与 110 个文件恢复通过，Kafka 回执及 Iceberg 快照绑定保留，完整性差异为 0 |
+
+以上外部结果来自 [GitHub Actions 运行 46797626151](https://github.com/F1ndWANG/AIC/actions/runs/46797626151)。该运行还通过了基础后端、HTTP 服务及 Compose Kafka 消费验收。分布式结果均使用隔离的合成数据与测试资源。
+
+## 上一轮本地验收（2026-12-01）
 
 环境：本机 Apple Silicon 工作区，Python 3.9.6，SQLite 与文件存储。测试数据为合成特征。当前机器无 PostgreSQL 服务、Docker、FFmpeg/FFprobe。
 

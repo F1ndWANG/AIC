@@ -22,11 +22,12 @@ demo 和 integration 使用合成特征、模拟标注与模型。demo 需要空
 
 ```mermaid
 flowchart TD
-    A["JSONL / API / 视频"] --> B["元数据和原件存储"]
+    A["JSONL / API / Kafka / 视频"] --> B["元数据和原件存储"]
     B --> C["质量 Worker / 隔离"]
     C --> D["候选挖掘"]
     D --> E["分派、多人标注与复核"]
     E --> F["冻结数据版本"]
+    F --> K["Iceberg / Parquet 发布"]
     F --> G["训练与离线门禁"]
     G --> H["灰度分流与反馈验收"]
     H --> I["模型晋升 / 回滚"]
@@ -63,6 +64,8 @@ docker compose ps
 ```
 
 PostgreSQL、API（Gunicorn）、协调器、质量 Worker 和监控共享同一元数据配置与对象根。开发模式仅把 API 端口绑定本机。S3 可选配置见 [SCALE.md](SCALE.md)；未配置时使用单机容器共享卷。使用专用空数据库和独立对象前缀进行演示，生产业务必须接入经过审核的数据与模型。
+
+使用 `docker compose --profile scale up -d --build --scale stream=2 --scale worker=2` 可启动 Kafka 开发接入。Kafka 消费者执行事务化位点登记和数据隔离，已冻结训练版本可发布成带快照回执的 Iceberg 表。 [分布式接入与湖仓手册](DISTRIBUTED.md)
 
 ## 用自己的数据建立首个版本
 
@@ -161,6 +164,7 @@ python3 -m closedloop.maintenance --root runtime/restored integrity
 
 - [RESEARCH.md](RESEARCH.md) — 初始调研与论文、技术文档。
 - [IMPLEMENTATION_MAP.md](IMPLEMENTATION_MAP.md) — 按调研逐项核对已实现、验收与尚需环境接入的功能。
+- [DISTRIBUTED.md](DISTRIBUTED.md) — Kafka 接入、位点恢复、字节重放与 Iceberg 快照发布。
 - [SCALE.md](SCALE.md) — 接口、规模化架构和部署策略。
 - [VALIDATION.md](VALIDATION.md) — 已执行测试与待外部验收项。
 - [ops/prometheus-alerts.yaml](ops/prometheus-alerts.yaml) — 队列监控规则。

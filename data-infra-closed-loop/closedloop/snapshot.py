@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .core import Loop, LoopError, SCHEMA, encode, now
-from .maintenance import HASH, copy_file, hash_file, integrity, referenced
+from .maintenance import HASH, clear_restored_ownership, copy_file, hash_file, integrity, referenced
 
 # Topological order of table dependencies. Schema version markers are rebuilt by Loop.
 TABLES = (
@@ -235,10 +235,7 @@ def restore_snapshot(loop, source):
                 raise LoopError("Snapshot row count differs: "+table)
         if not isinstance(loop.db,sqlite3.Connection):
             loop.db.execute("SELECT setval(pg_get_serial_sequence('audit','seq'),COALESCE((SELECT MAX(seq) FROM audit),1),EXISTS(SELECT 1 FROM audit))")
-        # Old execution ownership cannot be carried into the new environment.
-        loop.db.execute("UPDATE jobs SET lease_until=0 WHERE state='RUNNING'")
-        loop.db.execute("UPDATE workflows SET lease_until=0 WHERE state='RUNNING'")
-        loop.db.execute("UPDATE stream_partitions SET owner_token=NULL")
+        clear_restored_ownership(loop)
         result=integrity(loop)
         if not result["passed"]:
             raise LoopError("Restored ledger or objects are incomplete")

@@ -79,3 +79,13 @@ class StreamLedgerTests(unittest.TestCase):
         target.restrict(row["sample_id"], "revoked", "fixture restriction")
         with self.assertRaises(LoopError):
             list(stream.replay_records(target, "ingress", 0, 0, 2, 10))
+
+    def test_local_backup_also_fences_stream_owner(self):
+        stream.commit_batch(self.loop, "ingress", [self.record(0, self.event)])
+        root = Path(self.temporary.name)
+        maintenance.backup(self.loop, root / "backup")
+        self.assertTrue(maintenance.restore(root / "backup", root / "restored")["integrity"]["passed"])
+        target = Loop(root / "restored")
+        self.addCleanup(target.close)
+        self.assertIsNone(stream.position(target, "ingress", 0)["owner_token"])
+        self.assertEqual(stream.position(target, "ingress", 0)["next_offset"], 1)

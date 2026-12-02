@@ -196,6 +196,13 @@ def require_local(loop=None):
         raise LoopError("Local snapshot requires local storage")
 
 
+def clear_restored_ownership(loop):
+    """Discard execution ownership inherited from the source environment."""
+    loop.db.execute("UPDATE jobs SET lease_until=0 WHERE state='RUNNING'")
+    loop.db.execute("UPDATE workflows SET lease_until=0 WHERE state='RUNNING'")
+    loop.db.execute("UPDATE stream_partitions SET owner_token=NULL")
+
+
 def backup(loop, destination):
     require_local(loop)
     target = Path(destination).resolve()
@@ -257,11 +264,13 @@ def restore(source, destination):
         copy_file(backup_root/relative, target/relative, entry["sha256"])
     loop = Loop(target)
     try:
-        sqlite_result = loop.db.execute("PRAGMA integrity_check").fetchone()[0]
-        foreign_keys = loop.db.execute("PRAGMA foreign_key_check").fetchall()
-        report = integrity(loop)
-        if sqlite_result != "ok" or foreign_keys or not report["passed"]:
-            raise LoopError("Restored database or object references are incomplete")
+        with loop.transaction():
+            clear_restored_ownership(loop)
+            sqlite_result = loop.db.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign_keys = loop.db.execute("PRAGMA foreign_key_check").fetchall()
+            report = integrity(loop)
+            if sqlite_result != "ok" or foreign_keys or not report["passed"]:
+                raise LoopError("Restored database or object references are incomplete")
     finally:
         loop.close()
     marker.unlink()
