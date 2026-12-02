@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from wsgiref.simple_server import make_server
 
 from .core import Loop, LoopError
-from . import workflow, annotation_view, contracts
+from . import workflow, annotation_view, contracts, stream, stream_health
 from .monitor import inspect as monitor_queue
 from .canary import finish as finish_canary, promote as promote_canary, cancel as cancel_canary
 
@@ -93,6 +93,7 @@ def create_app(root, tokens, identities=None, require_assignments=False):
         workflow_states = {row["state"]:row["n"] for row in loop.db.execute("SELECT state,COUNT(*) AS n FROM workflows GROUP BY state")}
         for name in ("QUEUED","RUNNING","WAITING","SUCCEEDED","REJECTED","FAILED","CANCELLED"):
             lines.append('closedloop_workflows{state="' + name.lower() + '"} ' + str(workflow_states.get(name,0)))
+        lines.extend(stream_health.database_metrics(loop))
         return BinaryResponse(("\n".join(lines)+"\n").encode(), "text/plain; version=0.0.4; charset=utf-8")
 
     routes = {
@@ -122,6 +123,7 @@ def create_app(root, tokens, identities=None, require_assignments=False):
         ("POST", "/v1/feedback"): ("feedback", lambda loop, body: {"feedback_id": loop.feedback(
             body["feedback_id"], body["prediction_id"], body["label"], body["source"], body["available_at"])}),
         ("GET", "/v1/status"): ("operator", lambda loop, body: loop.status()),
+        ("GET", "/v1/streams"): ("operator", lambda loop, body: stream.status(loop)),
         ("GET", "/v1/queue"): ("operator", lambda loop, body: dict(loop.db.execute(
             "SELECT COUNT(CASE WHEN state='PENDING' THEN 1 END) AS pending, "
             "COUNT(CASE WHEN state='RUNNING' AND lease_until<=? THEN 1 END) AS expired, "

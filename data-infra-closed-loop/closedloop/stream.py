@@ -302,12 +302,12 @@ def kafka_config():
     return {"bootstrap.servers":servers,**settings}
 
 
-def inspect_topic(config,topic):
+def describe_topic(config, topic, admin=None):
     from confluent_kafka import TopicCollection
     from confluent_kafka.admin import AdminClient, ConfigResource, ResourceType
     if not isinstance(topic,str) or not TOPIC.fullmatch(topic) or topic in (".",".."):
         raise LoopError("Invalid Kafka topic")
-    admin=AdminClient(config)
+    admin=admin or AdminClient(config)
     cluster=admin.describe_cluster(request_timeout=10).result(timeout=12)
     desc=admin.describe_topics(TopicCollection([topic]),request_timeout=10)[topic].result(timeout=12)
     ident=desc.topic_id
@@ -317,7 +317,16 @@ def inspect_topic(config,topic):
     if (not cluster.cluster_id or not int(opaque_id,16) or desc.is_internal or not desc.partitions or
             settings["cleanup.policy"].value.strip()!="delete"):
         raise LoopError("Ingress requires an identified non-compacted, dedicated Kafka topic with cleanup.policy=delete")
-    return cluster.cluster_id,opaque_id
+    return cluster.cluster_id,opaque_id,desc
+
+
+def inspect_topic(config, topic):
+    cluster_id, topic_id, _ = describe_topic(config, topic)
+    return cluster_id, topic_id
+
+
+class KafkaAcknowledgementError(LoopError):
+    """The ledger committed but the consumer group acknowledgement failed."""
 
 
 def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=None,
@@ -386,7 +395,7 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
                 offsets=[TopicPartition(topic,p,n) for p,n in report["offsets"].items()]
                 acknowledged=consumer.commit(offsets=offsets,asynchronous=False)
                 if acknowledged is None or any(p.error for p in acknowledged):
-                    raise LoopError("Kafka acknowledgement failed; durable checkpoint retained")
+                    raise KafkaAcknowledgementError("Kafka acknowledgement failed; durable checkpoint retained")
                 totals["records"]+=len(batch)
                 for key in ("accepted","rejected","replayed_offsets"):
                     totals[key]+=report[key]

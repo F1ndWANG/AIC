@@ -89,7 +89,7 @@ jobs:
           import os, psycopg
           from psycopg import sql
           with psycopg.connect(os.environ["CLOSEDLOOP_POSTGRES_DSN"], autocommit=True) as conn:
-              for database in ("closedloop_restore_ci", "closedloop_scale_ci", "closedloop_iceberg_ci"):
+              for database in ("closedloop_restore_ci", "closedloop_scale_ci", "closedloop_iceberg_ci", "closedloop_ha_ci"):
                   conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
           PYTHON
       - name: Real PostgreSQL, S3-compatible media and cross-backend recovery
@@ -121,6 +121,21 @@ jobs:
             python -m closedloop.lake --root /tmp/lake-cli-demo publish dataset_initial --batch-rows 8
             python -m closedloop.lake --root /tmp/lake-cli-demo verify dataset_initial
           '
+      - name: Measure full pipeline during one Kafka broker loss
+        timeout-minutes: 8
+        env:
+          CLOSEDLOOP_POSTGRES_DSN: postgresql://closedloop:ci_fixture_only@127.0.0.1:5432/closedloop_ha_ci
+          CLOSEDLOOP_S3_PREFIX: kafka-ha-ci
+        run: |
+          docker stop closedloop-kafka
+          bash ops/ha-drill.sh closedloop-acceptance runtime/ha-benchmark.json
+      - name: Retain synthetic benchmark measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafka-ha-benchmark
+          path: data-infra-closed-loop/runtime/ha-benchmark.json
+          if-no-files-found: error
+          retention-days: 30
       - if: failure()
         run: |
           docker logs --tail=100 closedloop-s3 || true

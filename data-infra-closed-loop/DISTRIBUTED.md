@@ -74,3 +74,42 @@ python3.12 -m closedloop.lake --root runtime/lake-demo verify dataset_initial
 ## 验收范围
 
 GitHub Actions 使用临时 Kafka、PostgreSQL、S3 兼容存储及独立的 PostgreSQL Iceberg catalog。镜像中的 `closedloop.scale_acceptance` 验证并发批接入、真实退出后的 Kafka 恢复、原始字节重放、Iceberg 入仓与回读、丢失回执的恢复、撤回控制和逻辑快照恢复。容量验收需针对业务消息大小、分区数、对象存储写入和 broker 副本配置重新测量。 [Data Infra CI](https://github.com/F1ndWANG/AIC/actions/workflows/data-infra-ci.yml)
+
+## 分区诊断
+
+配置元数据库与 `CLOSEDLOOP_KAFKA_BOOTSTRAP`，然后查询已注册的流。
+
+```bash
+python -m closedloop.stream_health --root runtime/business business_events --max-lag 1000
+```
+
+| 读数 | 定义 |
+|---|---|
+| `next_offset` | 数据库已持久化的下一位点，用于接续消费 |
+| `visible_end_offset` | Kafka `read_committed` 消费者可见的末尾位点 |
+| `offset_lag` | 可见末尾与可读起点之间的 offset 距离，事务记录可产生 offset 间隔 |
+| `retention_gap_offsets` | 检查点落在 broker 当前最早位点之前的距离 |
+| `group_offset_behind` | Kafka 已确认的位点落后数据库的距离，由提交顺序和进程恢复共同影响 |
+| `replicas` / `isr` | 计划副本与当前同步副本，少于计划副本时报告 `under_replicated` |
+
+诊断检查 topic 身份、位点方向与阈值。`--max-lag` 超限或检测到异常时返回非零状态。应用的 operator 接口 `/v1/streams` 和 `/metrics` 只查询数据库，返回位点及接入、拒绝、间隔计数。Kafka 可见末尾、组位点和副本拓扑由独立诊断命令读取。 [Kafka 客户端 API](https://docs.confluent.io/platform/8.1/clients/api-docs/confluent-kafka-python.html)
+
+## 吞吐压测与三节点演练
+
+准备专用的空 PostgreSQL 数据库和测试 S3 前缀，配置 `CLOSEDLOOP_POSTGRES_DSN`、`CLOSEDLOOP_S3_BUCKET`、`CLOSEDLOOP_S3_PREFIX` 及对象存储连接参数。已有测试 broker 可用 `benchmark --external` 执行单阶段压测。
+
+```bash
+python -m closedloop.benchmark --external --records 1000 --partitions 6 \
+  --consumers 2 --workers 4 --payload-bytes 1024
+```
+
+Linux Docker 环境可运行完整故障演练。脚本创建三节点 KRaft 测试集群，结束时清理由脚本创建的容器和卷，报告与测试数据库数据保留。
+
+```bash
+docker build --build-arg INCLUDE_SCALE=1 -t closedloop-acceptance .
+bash ops/ha-drill.sh closedloop-acceptance runtime/ha-benchmark.json
+```
+
+演练依次测量正常、一个 broker 停止和副本恢复三个阶段。每阶段默认 400 条 1 KiB 合成消息，使用 `acks=all`、3 副本和最少 2 个同步副本。脚本停止分区 0 的实际 leader，在 broker 离线时继续接入，等待 leader 切换，并在重启后核对 ISR 恢复为 3 个副本。对账逐条比较 Kafka 回执与数据库的分区、offset、摘要及质检状态。`CLOSEDLOOP_HA_RECORDS` 和 `CLOSEDLOOP_HA_PAYLOAD_BYTES` 可调节负载。 [Kafka topic 配置](https://kafka.apache.org/40/generated/topic_config.html)
+
+JSON 报告给出生产者回执、数据库可见和质检 READY 的 p50、p95、p99 及最大延迟。数据库与质检读数以轮询首次观测为准，包含默认 100 ms 的采样粒度。阶段吞吐从首条投递准备至最后一条 READY。演练使用同一主机上的 Kafka、合成数值特征和突发负载，结果适用于版本复现与回归比较。CI 保留 `kafka-ha-benchmark` 报告，可在对应运行的 Artifacts 中查看。 [Data Infra CI](https://github.com/F1ndWANG/AIC/actions/workflows/data-infra-ci.yml)
