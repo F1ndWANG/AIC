@@ -330,7 +330,7 @@ class KafkaAcknowledgementError(LoopError):
 
 
 def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=None,
-            allow_retained_start=False,stopped=None,after_durable=None):
+            allow_retained_start=False,stopped=None,after_durable=None,on_assignment=None):
     from confluent_kafka import Consumer, KafkaException, TopicPartition
     if not 1<=batch_size<=1000 or (stop_after is not None and stop_after<=0) or (idle_timeout is not None and idle_timeout<=0):
         raise LoopError("Invalid consumer batch or termination settings")
@@ -344,6 +344,10 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
                        "session.timeout.ms":15000,"heartbeat.interval.ms":3000,"queued.max.messages.kbytes":65536})
     owners={}
     last_identity=time.monotonic()
+
+    def publish_assignment():
+        if on_assignment is not None:
+            on_assignment(tuple(sorted(owners)))
 
     def check_identity():
         nonlocal last_identity
@@ -362,10 +366,12 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
             owners[part.partition]=owner
             assigned.append(TopicPartition(topic,part.partition,offset))
         client.assign(assigned)
+        publish_assignment()
 
     def on_revoke(_client,partitions):
         old={p.partition:owners.pop(p.partition) for p in partitions if p.partition in owners}
         relinquish(loop,stream_id,old)
+        publish_assignment()
 
     totals={"records":0,"accepted":0,"rejected":0,"replayed_offsets":0}
     last=time.monotonic()
@@ -404,7 +410,11 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
         try:
             consumer.close()
         finally:
-            relinquish(loop,stream_id,owners)
+            try:
+                relinquish(loop,stream_id,owners)
+            finally:
+                owners.clear()
+                publish_assignment()
     return totals
 
 

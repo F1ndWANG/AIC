@@ -55,7 +55,7 @@ def assess(binding, checkpoints, broker, max_lag=None):
 
 
 def inspect(loop, stream_id, max_lag=None, config=None):
-    from confluent_kafka import ConsumerGroupTopicPartitions, IsolationLevel, TopicPartition
+    from confluent_kafka import Consumer, IsolationLevel, KafkaException, TopicPartition
     from confluent_kafka.admin import AdminClient, OffsetSpec
 
     binding = stream.source(loop, stream_id)
@@ -66,12 +66,18 @@ def inspect(loop, stream_id, max_lag=None, config=None):
         raise LoopError("Kafka topic epoch differs from the bound stream")
     partitions = [TopicPartition(binding["topic"], item.id) for item in topic.partitions]
     group_id = "closedloop." + stream_id
-    request = ConsumerGroupTopicPartitions(group_id, partitions)
-    group = admin.list_consumer_group_offsets([request], request_timeout=8)[group_id].result(timeout=10)
+    # A passive consumer can read committed offsets without joining the group.
+    # Avoid the native AdminClient group-query crash tracked in librdkafka #4605.
+    reader = Consumer({**config, "group.id": group_id, "enable.auto.commit": False,
+                       "enable.auto.offset.store": False})
+    try:
+        group_offsets = reader.committed(partitions, timeout=8)
+    finally:
+        reader.close()
     committed = {}
-    for item in group.topic_partitions or []:
+    for item in group_offsets:
         if item.error:
-            raise LoopError("Could not read committed group offsets")
+            raise KafkaException(item.error)
         committed[item.partition] = item.offset if item.offset >= 0 else None
 
     # Read the ledger after the group and before watermarks. A concurrent

@@ -64,10 +64,12 @@ case "$broker_id" in
   *) printf 'Unexpected lab broker ID\n' >&2; exit 1 ;;
 esac
 broker_container=$("${compose[@]}" ps -q "kafka-$broker_id")
+printf 'Stopping lab broker %s, leader of partition 0\n' "$broker_id"
 "${compose[@]}" kill --signal SIGKILL "kafka-$broker_id"
 [[ $(docker inspect --format '{{.State.Running}}' "$broker_container") == false ]]
 docker exec "$benchmark" touch "$marker_dir/broker-stopped"
 wait_marker restart-ready.json
+printf 'Restarting lab broker %s after degraded-phase reconciliation\n' "$broker_id"
 "${compose[@]}" start "kafka-$broker_id"
 docker exec "$benchmark" touch "$marker_dir/broker-restarted"
 [[ $(docker wait "$benchmark") == 0 ]]

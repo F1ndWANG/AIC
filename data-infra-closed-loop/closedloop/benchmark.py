@@ -3,13 +3,14 @@ import argparse
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from . import contracts, stream, stream_health
 from .core import Loop, LoopError, digest, encode, now
@@ -75,26 +76,30 @@ def topic_topology(admin, topic):
                       "isr": sorted(node.id for node in (item.isr or []))} for item in result.partitions}
 
 
-def stable_group(admin, stream_id, topic, members, partitions):
-    group_id = "closedloop." + stream_id
-    result = admin.describe_consumer_groups([group_id], request_timeout=4)[group_id].result(timeout=6)
-    assigned = [sorted(part.partition for part in member.assignment.topic_partitions if part.topic == topic)
-                for member in result.members]
-    coverage = sorted(partition for group in assigned for partition in group)
-    return sorted(assigned) if len(assigned) == members and all(assigned) and coverage == list(range(partitions)) else None
-
-
 @contextmanager
 def running_pipeline(root, stream_id, topic, consumers, workers, batch_size):
     from confluent_kafka import KafkaException
     stopped = Event()
     restarts = [[] for _ in range(consumers)]
+    assignments = [() for _ in range(consumers)]
+    assignment_lock = Lock()
+
+    def assigned(index, partitions):
+        with assignment_lock:
+            assignments[index] = partitions
+
+    def covered(partitions):
+        with assignment_lock:
+            current = [list(group) for group in assignments]
+        coverage = sorted(partition for group in current for partition in group)
+        return sorted(current) if all(current) and coverage == list(range(partitions)) else None
 
     def consume(index):
         while not stopped.is_set():
             loop = Loop(root)
             try:
-                stream.consume(loop, stream_id, topic, batch_size=batch_size, stopped=stopped)
+                stream.consume(loop, stream_id, topic, batch_size=batch_size, stopped=stopped,
+                               on_assignment=lambda partitions: assigned(index, partitions))
                 return
             except (KafkaException, TimeoutError, stream.KafkaAcknowledgementError) as exc:
                 restarts[index].append(type(exc).__name__)
@@ -126,7 +131,7 @@ def running_pipeline(root, stream_id, topic, consumers, workers, batch_size):
                         raise LoopError("Benchmark pipeline stopped before completion")
 
         try:
-            yield check, restarts
+            yield check, restarts, covered
         finally:
             stopped.set()
     for task in tasks:
@@ -273,16 +278,16 @@ def run(loop, args, fault_dir):
                            "observer_poll_ms": args.poll_ms}, "phases": []}
     expected = {}
     wait_for("full replica synchronization", fully_replicated, args.timeout)
-    with running_pipeline(loop.root, stream_id, topic, args.consumers, args.workers, args.batch_size) as (check, restarts):
+    with running_pipeline(loop.root, stream_id, topic, args.consumers, args.workers, args.batch_size) as (check, restarts, covered):
         report["initial_assignments"] = wait_for(
-            "consumer group assignment", lambda: stable_group(admin, stream_id, topic, args.consumers, args.partitions),
-            args.timeout, check)
+            "consumer group assignment", lambda: covered(args.partitions), args.timeout, check)
 
         def execute(name):
             result, receipts = phase(loop.root, producer, topic, name, f"{stream_id}_{name}", args, check)
             expected.update(receipts)
             verify_receipts(loop, stream_id, expected)
             report["phases"].append(result)
+            print(json.dumps({"benchmark_phase_complete": name, "verified_records": len(expected)}), file=sys.stderr, flush=True)
 
         execute("baseline")
         if fault_dir:
@@ -299,11 +304,13 @@ def run(loop, args, fault_dir):
                 return None
 
             degraded = wait_for("new leader and two ISR replicas", changed_leader, args.timeout, check)
-            degraded_monitor = stream_health.inspect(loop, stream_id, max_lag=0, config=config)
-            if degraded_monitor["total_offset_lag"] != 0 or not any(
-                alert["code"] == "under_replicated" for alert in degraded_monitor["alerts"]
-            ):
-                raise LoopError("Degraded stream monitor did not report drained but under-replicated partitions")
+
+            def inspect_degraded():
+                status = stream_health.inspect(loop, stream_id, max_lag=0, config=config)
+                codes = {alert["code"] for alert in status["alerts"]}
+                return status if status["total_offset_lag"] == 0 and codes == {"under_replicated"} else None
+
+            degraded_monitor = wait_for("drained but under-replicated partitions", inspect_degraded, args.timeout, check)
             report["fault"] = {"stopped_broker": leader_before, "partition": 0,
                                "leader_during_outage": degraded["leader"], "outage_isr": degraded["isr"],
                                "degraded_alerts": degraded_monitor["alerts"]}
