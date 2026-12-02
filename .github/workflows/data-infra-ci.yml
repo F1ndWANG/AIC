@@ -157,8 +157,10 @@ jobs:
           loop = Loop('/runtime')
           try:
               summary = loop.db.execute('SELECT COUNT(DISTINCT owner_token) AS owners, SUM(accepted_count) AS accepted FROM stream_partitions WHERE stream_id=?', ('dev_events',)).fetchone()
-              print(json.dumps(dict(summary)))
-              if summary['owners'] != 2 or summary['accepted'] != 16:
+              owners = summary['owners']
+              accepted = int(summary['accepted'] or 0)
+              print(json.dumps({'owners': owners, 'accepted': accepted}))
+              if owners != 2 or accepted != 16:
                   raise SystemExit(1)
           finally:
               loop.close()
