@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build the actual service image for integration
-        run: docker build -t closedloop-acceptance .
+        run: docker build --build-arg INCLUDE_SCALE=1 -t closedloop-acceptance .
         timeout-minutes: 6
       - name: Start disposable SeaweedFS S3-compatible service
         run: |
@@ -82,13 +82,15 @@ jobs:
           else:
               raise RuntimeError("S3 fixture did not become ready")
           PYTHON
-      - name: Create dedicated restore database
+      - name: Create dedicated restore, stream and Iceberg catalog databases
         run: |
           docker run --rm -i --network host -e CLOSEDLOOP_POSTGRES_DSN \
             closedloop-acceptance python - <<'PYTHON'
           import os, psycopg
+          from psycopg import sql
           with psycopg.connect(os.environ["CLOSEDLOOP_POSTGRES_DSN"], autocommit=True) as conn:
-              conn.execute("CREATE DATABASE closedloop_restore_ci")
+              for database in ("closedloop_restore_ci", "closedloop_scale_ci", "closedloop_iceberg_ci"):
+                  conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
           PYTHON
       - name: Real PostgreSQL, S3-compatible media and cross-backend recovery
         run: |
@@ -97,8 +99,25 @@ jobs:
             -e CLOSEDLOOP_S3_PREFIX -e CLOSEDLOOP_RESTORE_DSN -e CLOSEDLOOP_RESTORE_S3_PREFIX \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
             closedloop-acceptance python -m closedloop.integration --external --events 200
+      - name: Start disposable Apache Kafka broker
+        run: docker run --rm -d --name closedloop-kafka -p 127.0.0.1:9092:9092 apache/kafka:4.0.2
+      - name: Kafka crash recovery, governed replay and real Iceberg on S3
+        timeout-minutes: 6
+        env:
+          CLOSEDLOOP_POSTGRES_DSN: postgresql://closedloop:ci_fixture_only@127.0.0.1:5432/closedloop_scale_ci
+          CLOSEDLOOP_ICEBERG_CATALOG_URI: postgresql+psycopg2://closedloop:ci_fixture_only@127.0.0.1:5432/closedloop_iceberg_ci
+          CLOSEDLOOP_S3_PREFIX: distributed-ci
+          CLOSEDLOOP_KAFKA_BOOTSTRAP: 127.0.0.1:9092
+        run: |
+          docker run --rm --network host \
+            -e CLOSEDLOOP_POSTGRES_DSN -e CLOSEDLOOP_S3_ENDPOINT -e CLOSEDLOOP_S3_BUCKET -e CLOSEDLOOP_S3_PREFIX \
+            -e CLOSEDLOOP_KAFKA_BOOTSTRAP -e CLOSEDLOOP_ICEBERG_CATALOG_URI \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+            closedloop-acceptance python -m closedloop.scale_acceptance
       - if: failure()
-        run: docker logs closedloop-s3 || true
+        run: |
+          docker logs --tail=100 closedloop-s3 || true
+          docker logs --tail=100 closedloop-kafka || true
   compose-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -112,7 +131,25 @@ jobs:
       - run: docker compose up --build -d --scale worker=2 --wait --wait-timeout 180
       - name: Exercise real HTTP ingress, Worker and dashboard
         run: python -m closedloop.compose_smoke
+      - name: Exercise the reusable Compose Kafka profile
+        timeout-minutes: 7
+        run: |
+          docker compose --profile scale up --build -d kafka kafka-init stream
+          python - <<'PYTHON' | docker compose --profile scale exec -T stream python -m closedloop.stream publish-jsonl --topic closedloop.events -
+          import json
+          from closedloop.core import now
+          print(json.dumps({"event_id":"compose-kafka-fixture","group_id":"compose-kafka-fixture",
+                            "source":"compose","event_time":now(),"usage":"train_eval","features":[5,6]}))
+          PYTHON
+          for attempt in $(seq 1 45); do
+            if docker compose --profile scale exec -T stream python -m closedloop.stream --root /runtime status --stream-id dev_events | \
+              python -c 'import json,sys; sources=json.load(sys.stdin); sys.exit(not (sources and sum(p["accepted_count"] for p in sources[0]["partitions"])==1))'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
       - if: failure()
-        run: docker compose logs --tail=100
+        run: docker compose --profile scale logs --tail=100
       - if: always()
-        run: docker compose down --volumes
+        run: docker compose --profile scale down --volumes

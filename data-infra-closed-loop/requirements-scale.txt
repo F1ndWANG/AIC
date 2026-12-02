@@ -1,0 +1,4 @@
+# Optional Kafka and Iceberg data plane. Tested with Python 3.12 in CI.
+confluent-kafka==2.13.2
+pyiceberg[pyarrow,sql-postgres,sql-sqlite]==0.11.1
+pyarrow>=19,<24

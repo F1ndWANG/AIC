@@ -19,6 +19,8 @@ def referenced(db, read):
         ("samples", ("object_hash",)), ("releases", ("manifest_hash",)),
         ("runs", ("artifact_hash", "report_hash")), ("evaluations", ("report_hash",)),
         ("holdout_reports", ("report_hash",)), ("experiments", ("report_hash",)),
+        ("stream_records", ("raw_hash",)),
+        ("lake_publications", ("report_hash",)),
     ):
         for row in db.execute("SELECT " + ",".join(columns) + " FROM " + table):
             objects.update(row[col] for col in columns if row[col])
@@ -75,7 +77,7 @@ def verify_media(loop, key):
 
 
 def integrity(loop):
-    from . import contracts
+    from . import contracts, stream
     objects, media, issues = referenced(loop.db, loop.get)
     for key in sorted(objects):
         try:
@@ -137,6 +139,15 @@ def integrity(loop):
                 issues.append({"release": release["id"], "reason": "membership_index_count_mismatch"})
         except Exception as exc:
             issues.append({"release": release["id"], "reason": type(exc).__name__})
+    issues.extend(stream.check_ledger(loop))
+    for publication in loop.db.execute("SELECT p.*,r.manifest_hash FROM lake_publications p JOIN releases r ON r.id=p.release_id"):
+        try:
+            report=loop.get(publication["report_hash"])
+            if (any(publication[key]!=report[key] for key in ("release_id","catalog_id","table_name","table_uuid","snapshot_id")) or
+                    report["release_manifest_sha256"]!=publication["manifest_hash"]):
+                raise LoopError("Lakehouse publication binding differs")
+        except Exception as exc:
+            issues.append({"publication":publication["id"],"reason":type(exc).__name__})
     return {"checked_at": now(), "object_references": len(objects), "media_references": len(media),
             "differences": differences, "issues": issues,
             "passed": not issues and not any(differences.values())}

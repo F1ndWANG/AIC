@@ -54,6 +54,28 @@ class Postgres:
     def begin_queue(self):
         self.connection.execute("BEGIN")
 
+    def begin_ingress(self):
+        """Concurrent ingress; exclusive governance transactions still fence all writers."""
+        self.connection.execute("BEGIN")
+        try:
+            self.connection.execute("SELECT pg_advisory_xact_lock_shared(826174211)")
+        except Exception:
+            self.rollback()
+            raise
+
+    def lock_events(self, event_ids):
+        import hashlib
+        # Separate two-int advisory-lock namespace from the global bigint lock.
+        # A hash collision only serializes unrelated events; identity is still checked in SQL.
+        keys = {int.from_bytes(hashlib.sha256(value.encode()).digest()[:4], "big", signed=True)
+                for value in event_ids}
+        if keys:
+            self.connection.execute(
+                "SELECT pg_advisory_xact_lock(826174212, ordered.event_key) "
+                "FROM (SELECT unnest(%s::integer[]) AS event_key ORDER BY event_key) AS ordered",
+                (sorted(keys),),
+            )
+
     def __enter__(self):
         self.execute("BEGIN IMMEDIATE")
         return self

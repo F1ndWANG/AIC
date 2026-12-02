@@ -155,6 +155,29 @@ CREATE TABLE IF NOT EXISTS quality_checks(
     outcome TEXT NOT NULL, report_sha256 TEXT NOT NULL, report TEXT NOT NULL, created TEXT NOT NULL,
     PRIMARY KEY(sample_id,attempt)
 );
+CREATE TABLE IF NOT EXISTS stream_sources(
+    id TEXT PRIMARY KEY, topic TEXT NOT NULL, cluster_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+    allow_retained_start INTEGER NOT NULL, created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stream_partitions(
+    stream_id TEXT NOT NULL REFERENCES stream_sources(id), partition_id INTEGER NOT NULL,
+    start_offset BIGINT NOT NULL, next_offset BIGINT NOT NULL,
+    accepted_count BIGINT NOT NULL, rejected_count BIGINT NOT NULL, gap_offsets BIGINT NOT NULL,
+    owner_token TEXT, updated TEXT NOT NULL, PRIMARY KEY(stream_id,partition_id)
+);
+CREATE TABLE IF NOT EXISTS stream_records(
+    stream_id TEXT NOT NULL, partition_id INTEGER NOT NULL, record_offset BIGINT NOT NULL,
+    raw_hash TEXT NOT NULL, value_sha256 TEXT NOT NULL, outcome TEXT NOT NULL, event_id TEXT,
+    sample_id TEXT REFERENCES samples(id), reject_code TEXT, created TEXT NOT NULL,
+    PRIMARY KEY(stream_id,partition_id,record_offset),
+    FOREIGN KEY(stream_id,partition_id) REFERENCES stream_partitions(stream_id,partition_id)
+);
+CREATE INDEX IF NOT EXISTS stream_records_outcome ON stream_records(stream_id,outcome,partition_id,record_offset);
+CREATE TABLE IF NOT EXISTS lake_publications(
+    id TEXT PRIMARY KEY, release_id TEXT NOT NULL REFERENCES releases(id), catalog_id TEXT NOT NULL,
+    table_name TEXT NOT NULL, table_uuid TEXT NOT NULL, snapshot_id BIGINT NOT NULL,
+    report_hash TEXT NOT NULL, created TEXT NOT NULL
+);
 
 """
 
@@ -181,9 +204,11 @@ class Loop:
         self.db.close()
 
     @contextmanager
-    def transaction(self, queue=False):
+    def transaction(self, queue=False, ingress=False):
         """Start the write transaction before read/modify/write checks."""
-        if queue and hasattr(self.db, "begin_queue"):
+        if ingress and hasattr(self.db, "begin_ingress"):
+            self.db.begin_ingress()
+        elif queue and hasattr(self.db, "begin_queue"):
             self.db.begin_queue()
         else:
             self.db.execute("BEGIN IMMEDIATE")
@@ -246,7 +271,8 @@ class Loop:
             raise LoopError("对象摘要校验失败: " + key)
         return json.loads(raw)
 
-    def prepare_event(self, event):
+    def validate_event(self, event):
+        """Pure validation and canonical metadata; no object or database write."""
         if not isinstance(event, dict):
             raise LoopError("事件必须为对象")
         for field in ("event_id", "source", "group_id", "event_time", "features"):
@@ -266,14 +292,21 @@ class Loop:
         raw = encode(event)
         key = digest(raw.encode())
         sid = "s_" + digest(event["event_id"].encode())[:24]
-        obj = self.put({"features": event["features"]})
         return {"sid": sid, "event_id": event["event_id"], "digest": key, "raw": raw,
-                "source": event["source"], "group_id": event["group_id"], "object_hash": obj,
+                "source": event["source"], "group_id": event["group_id"],
                 "event_time": event_time, "feature_schema": schema, "usage": usage, "expires_at": expires}
 
-    def save_prepared(self, prepared):
+    def prepare_event(self, event):
+        item = self.validate_event(event)
+        return dict(item, object_hash=self.put({"features": event["features"]}))
+
+    def save_prepared(self, prepared, event_locks_held=False):
         """Register prepared immutable objects inside the caller's write transaction."""
         from .contracts import require_registration
+        # Acquire per-event locks in a stable order, including overlapping batches.
+        if not event_locks_held and hasattr(self.db,"lock_events"):
+            prepared = list(prepared)
+            self.db.lock_events(item["event_id"] for item in prepared)
         ids = []
         for item in prepared:
             sid = item["sid"]
@@ -298,7 +331,7 @@ class Loop:
         if not isinstance(events, list) or not 1 <= len(events) <= 1000:
             raise LoopError("Batch requires 1–1000 events")
         prepared = [self.prepare_event(event) for event in events]
-        with self.transaction():
+        with self.transaction(ingress=True):
             return self.save_prepared(prepared)
 
     def ingest(self, event):
@@ -1106,7 +1139,7 @@ class Loop:
                 "input_sample": self.row("samples", prediction["sample_id"])}
 
     def status(self):
-        tables = ("events", "imports", "samples", "annotations", "releases", "runs", "evaluations", "deployments", "predictions", "feedback", "batches", "iterations", "experiments", "workflows", "feature_contracts", "quality_checks", "audit")
+        tables = ("events", "imports", "samples", "annotations", "releases", "runs", "evaluations", "deployments", "predictions", "feedback", "batches", "iterations", "experiments", "workflows", "feature_contracts", "quality_checks", "stream_sources", "stream_partitions", "stream_records", "lake_publications", "audit")
         counts = {t: self.db.execute("SELECT COUNT(*) AS n FROM " + t).fetchone()["n"] for t in tables}
         counts["jobs"] = {r["state"]: r["n"] for r in self.db.execute("SELECT state,COUNT(*) n FROM jobs GROUP BY state")}
         counts["active_deployment"] = self.active()

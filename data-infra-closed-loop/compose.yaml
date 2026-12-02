@@ -61,6 +61,57 @@ services:
   monitor:
     <<: *loop
     command: ["python", "-m", "closedloop.monitor", "--root", "/runtime", "--watch", "--interval", "60"]
+  kafka:
+    profiles: [scale]
+    image: apache/kafka:4.0.2
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: [CMD, /opt/kafka/bin/kafka-broker-api-versions.sh, --bootstrap-server, "kafka:9092"]
+      interval: 6s
+      timeout: 12s
+      retries: 15
+  kafka-init:
+    profiles: [scale]
+    image: apache/kafka:4.0.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--create", "--if-not-exists", "--topic", "closedloop.events", "--partitions", "4", "--replication-factor", "1", "--config", "cleanup.policy=delete"]
+  stream:
+    <<: *loop
+    profiles: [scale]
+    build:
+      context: .
+      args:
+        INCLUDE_SCALE: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *loop-environment
+      CLOSEDLOOP_KAFKA_BOOTSTRAP: kafka:9092
+    command: ["python", "-m", "closedloop.stream", "--root", "/runtime", "consume", "--stream-id", "dev_events", "--topic", "closedloop.events"]
 volumes:
   metadata:
   objects:
+  kafka-data:

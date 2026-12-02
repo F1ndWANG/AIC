@@ -16,9 +16,10 @@ from .maintenance import HASH, copy_file, hash_file, integrity, referenced
 
 # Topological order of table dependencies. Schema version markers are rebuilt by Loop.
 TABLES = (
-    "events", "imports", "feature_contracts", "samples", "jobs", "quality_checks", "annotations", "sample_policies",
+    "events", "imports", "feature_contracts", "samples", "jobs", "quality_checks", "stream_sources",
+    "stream_partitions", "stream_records", "annotations", "sample_policies",
     "votes", "vote_metadata", "annotation_exclusions", "annotation_assignments",
-    "releases", "release_members", "split_groups", "runs", "evaluations",
+    "releases", "release_members", "lake_publications", "split_groups", "runs", "evaluations",
     "deployments", "active", "predictions", "feedback", "batches", "iterations",
     "experiments", "experiment_slot", "experiment_predictions", "holdout_reports",
     "workflows", "audit",
@@ -237,6 +238,7 @@ def restore_snapshot(loop, source):
         # Old execution ownership cannot be carried into the new environment.
         loop.db.execute("UPDATE jobs SET lease_until=0 WHERE state='RUNNING'")
         loop.db.execute("UPDATE workflows SET lease_until=0 WHERE state='RUNNING'")
+        loop.db.execute("UPDATE stream_partitions SET owner_token=NULL")
         result=integrity(loop)
         if not result["passed"]:
             raise LoopError("Restored ledger or objects are incomplete")
