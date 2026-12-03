@@ -2,6 +2,7 @@
 import json
 import multiprocessing
 import os
+import socket
 import tempfile
 import time
 import uuid
@@ -115,21 +116,25 @@ def assert_uncommitted(config, topic):
         consumer.close()
 
 
-def reject_unavailable_bucket(loop, root, topic, config):
-    """Use the real object service with an unprovisioned bucket in the fixture."""
+def reject_unavailable_store(loop, root, topic, config):
+    """Give the real S3 SDK a reserved loopback port without a listening service."""
+    from botocore.exceptions import EndpointConnectionError
+
     before = loop.status()
-    with patch.dict(os.environ, {"CLOSEDLOOP_S3_BUCKET": "closedloop-missing-" + uuid.uuid4().hex}):
-        broken = Loop(root)
-        try:
-            stream.consume(broken, "scale_ingress", topic, batch_size=4, stop_after=4,
-                           idle_timeout=30, staging_workers=4)
-        except broken.remote_objects.error as exc:
-            code = exc.response["Error"]["Code"]
-            require(code in ("404", "NoSuchBucket"), "Unexpected object storage rejection")
-        else:
-            raise AssertionError("Missing S3 bucket did not block ingestion")
-        finally:
-            broken.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved_port:
+        reserved_port.bind(("127.0.0.1", 0))
+        endpoint = f"http://127.0.0.1:{reserved_port.getsockname()[1]}"
+        with patch.dict(os.environ, {"CLOSEDLOOP_S3_ENDPOINT": endpoint}):
+            broken = Loop(root)
+            try:
+                stream.consume(broken, "scale_ingress", topic, batch_size=4, stop_after=4,
+                               idle_timeout=30, staging_workers=4)
+            except EndpointConnectionError:
+                pass
+            else:
+                raise AssertionError("Unavailable S3 endpoint did not block ingestion")
+            finally:
+                broken.close()
     after = loop.status()
     require(all(after[name] == before[name] for name in ("stream_records", "events", "samples", "jobs")),
             "Object failure committed a receipt, sample or quality job")
@@ -137,14 +142,13 @@ def reject_unavailable_bucket(loop, root, topic, config):
     require(len(positions) == 3 and all(row["next_offset"] == row["start_offset"] == 0 for row in positions),
             "Object failure advanced the database checkpoint")
     assert_uncommitted(config, topic)
-    return code
 
 
 def stream_case(loop, root, events):
     config = stream.kafka_config()
     topic, replay_topic = prepare_topics(config)
     sent = produce_fixture(config, topic, events)
-    object_error = reject_unavailable_bucket(loop, root, topic, config)
+    reject_unavailable_store(loop, root, topic, config)
     process = multiprocessing.get_context("spawn").Process(target=crash_consumer, args=(root, topic))
     process.start()
     process.join(65)
@@ -171,7 +175,7 @@ def stream_case(loop, root, events):
     return {"partitions": len(state), "source_records": sent, "unique_events": len(events), "rejected": 4,
             "crash_after_database_commit_verified": True, "checkpoint_resume_verified": True,
             "compacted_topic_rejected": True, "exact_replayed_records": 3,
-            "object_write_failure": {"s3_error_code": object_error, "checkpoint_unchanged": True,
+            "object_write_failure": {"s3_error": "EndpointConnectionError", "checkpoint_unchanged": True,
                                      "broker_offset_unchanged": True, "same_records_recovered": True}}
 
 

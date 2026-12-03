@@ -42,7 +42,7 @@ docker compose --profile scale exec -T --index 1 stream \
 
 `gap_offsets` 记录 Kafka offset 间隔。`read_committed` 能跳过事务控制记录及已中止事务的消息。按分区检查 `next_offset`、broker 水位和拒绝账本以定位欠账。对象或数据库写入故障保留原有位点。单条 key/value 总上限为 2 MiB，批次事务按 16 MiB 分组。 [Kafka Python 消费者文档](https://docs.confluent.io/kafka-clients/python/current/index.html) · [Kafka topic 配置](https://kafka.apache.org/40/generated/topic_config.html)
 
-S3 接入默认在每个消费者内用 8 个线程校验并写入一批消息的内容寻址对象。本地文件默认串行。`consume --staging-workers N` 可在 1–16 间调整。批内对象全部写入后，消费者按原顺序登记事件、拒绝记录和位点。单个对象写入失败会阻断该批提交，已成功写入的不可变对象在重试时按摘要复用。 [Boto3 低层客户端并发说明](https://docs.aws.amazon.com/boto3/latest/guide/clients.html)
+S3 接入默认在每个消费者内用 8 个线程校验并写入一批消息的内容寻址对象。本地文件默认串行。`consume --staging-workers N` 可在 1–16 间调整。批内对象全部写入后，消费者按原顺序登记事件、拒绝记录和位点。单个对象写入失败会阻断该批提交，已成功写入的不可变对象在重试时按摘要复用。CI 使用不可达的本机端口让 S3 SDK 产生连接错误，并在切回真实对象服务后从原位点消费。 [Boto3 低层客户端并发说明](https://docs.aws.amazon.com/boto3/latest/guide/clients.html)
 
 为真实集群配置 `CLOSEDLOOP_POSTGRES_DSN`、共享对象存储以及 `CLOSEDLOOP_KAFKA_BOOTSTRAP`。TLS 和 SASL 可通过 `CLOSEDLOOP_KAFKA_SECURITY_JSON` 传入 `security.protocol`、`sasl.mechanisms`、`sasl.username`、`sasl.password` 及 TLS 文件路径。使用稳定 ID 启动和检查消费进度。
 
