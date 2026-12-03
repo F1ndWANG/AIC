@@ -51,7 +51,7 @@ def emit(path, value):
 
 
 def wait_for(description, probe, timeout, check=None):
-    from confluent_kafka import KafkaException
+    from confluent_kafka import KafkaError, KafkaException
     deadline = time.monotonic() + timeout
     last_error = None
     while time.monotonic() < deadline:
@@ -62,18 +62,21 @@ def wait_for(description, probe, timeout, check=None):
             if result:
                 return result
         except (KafkaException, TimeoutError) as exc:
-            last_error = type(exc).__name__
+            detail = exc.args[0] if exc.args else None
+            last_error = detail.name() if isinstance(detail, KafkaError) else type(exc).__name__
         time.sleep(0.2)
     detail = f" ({last_error})" if last_error else ""
     raise LoopError(f"Timed out waiting for {description}{detail}")
 
 
 def topic_topology(admin, topic):
-    from confluent_kafka import TopicCollection
-    result = admin.describe_topics(TopicCollection([topic]), request_timeout=5)[topic].result(timeout=7)
-    return {item.id: {"leader": item.leader.id if item.leader else -1,
-                      "replicas": sorted(node.id for node in (item.replicas or [])),
-                      "isr": sorted(node.id for node in (item.isr or []))} for item in result.partitions}
+    # Cluster metadata is served by any live broker. An all-topic request
+    # also avoids the single-topic auto-creation behavior of list_topics.
+    metadata = admin.list_topics(timeout=5).topics.get(topic)
+    if metadata is None or metadata.error:
+        return {}
+    return {item.id: {"leader": item.leader, "replicas": sorted(item.replicas), "isr": sorted(item.isrs)}
+            for item in metadata.partitions.values() if not item.error}
 
 
 @contextmanager
@@ -284,8 +287,8 @@ def run(loop, args, fault_dir):
                          "compression.type": "none", "message.timeout.ms": args.timeout * 1000,
                          "queue.buffering.max.messages": 10000})
 
-    def fully_replicated():
-        topology = topic_topology(admin, topic)
+    def fully_replicated(observer=admin):
+        topology = topic_topology(observer, topic)
         return topology if (len(topology) == args.partitions and all(
             len(item["replicas"]) == args.replicas and item["replicas"] == item["isr"] and item["leader"] >= 0
             for item in topology.values())) else None
@@ -312,7 +315,8 @@ def run(loop, args, fault_dir):
         batches = wait_for("batch timing observations", logged, args.timeout, check)
         result.update(staging_workers=staging_workers, consumer_batch_timings=summarize_batches(batches))
         report["phases"].append(result)
-        print(json.dumps({"benchmark_phase_complete": name, "verified_records": len(expected)}), file=sys.stderr, flush=True)
+        print(json.dumps({"benchmark_phase_complete": name, "verified_records": len(expected),
+                          "measurements": result}), file=sys.stderr, flush=True)
         return start_index + len(batches)
 
     if args.serial_reference:
@@ -332,15 +336,28 @@ def run(loop, args, fault_dir):
             timing_cursor = run_phase(name, check, batch_timings, timing_cursor, args.staging_workers)
 
         execute("baseline")
+        observation_config = config
         if fault_dir:
-            leader_before = topic_topology(admin, topic)[0]["leader"]
+            before = wait_for("healthy pre-fault topology", fully_replicated, args.timeout, check)
+            leader_before = before[0]["leader"]
+            survivors = [node for node in brokers if node.id != leader_before]
+            if len(survivors) != 2:
+                raise LoopError("Partition leader does not match the three lab brokers")
             emit(fault_dir / "fault-ready.json", {"broker_id": leader_before, "partition": 0})
             wait_for("broker stopped marker", (fault_dir / "broker-stopped").is_file, args.timeout, check)
             execute("broker_down")
 
+            # Observe from the surviving advertised listeners. Producer and
+            # consumers retain their original configuration during failover.
+            addresses = [f"[{node.host}]:{node.port}" if ":" in node.host else f"{node.host}:{node.port}"
+                         for node in survivors]
+            observation_config = {**config, "bootstrap.servers": ",".join(addresses)}
+            observer = AdminClient(observation_config)
+
             def changed_leader():
-                topology = topic_topology(admin, topic)
-                chosen = topology[0]
+                chosen = topic_topology(observer, topic).get(0)
+                if not chosen:
+                    return None
                 if chosen["leader"] not in (-1, leader_before) and len(chosen["isr"]) == 2 and leader_before not in chosen["isr"]:
                     return chosen
                 return None
@@ -348,7 +365,7 @@ def run(loop, args, fault_dir):
             degraded = wait_for("new leader and two ISR replicas", changed_leader, args.timeout, check)
 
             def inspect_degraded():
-                status = stream_health.inspect(loop, stream_id, max_lag=0, config=config)
+                status = stream_health.inspect(loop, stream_id, max_lag=0, config=observation_config)
                 codes = {alert["code"] for alert in status["alerts"]}
                 return status if status["total_offset_lag"] == 0 and codes == {"under_replicated"} else None
 
@@ -358,12 +375,12 @@ def run(loop, args, fault_dir):
                                "degraded_alerts": degraded_monitor["alerts"]}
             emit(fault_dir / "restart-ready.json", report["fault"])
             wait_for("broker restarted marker", (fault_dir / "broker-restarted").is_file, args.timeout, check)
-            restored = wait_for("restored three-replica ISR", fully_replicated, args.timeout, check)
+            restored = wait_for("restored three-replica ISR", lambda: fully_replicated(observer), args.timeout, check)
             report["fault"]["restored_isr"] = restored[0]["isr"]
             execute("recovered")
 
         def reconciled():
-            status = stream_health.inspect(loop, stream_id, max_lag=0, config=config)
+            status = stream_health.inspect(loop, stream_id, max_lag=0, config=observation_config)
             return status if status["ok"] and all(
                 item["group_offset"] == item["next_offset"] for item in status["partitions"]
             ) else None
