@@ -115,10 +115,36 @@ def assert_uncommitted(config, topic):
         consumer.close()
 
 
+def reject_unavailable_bucket(loop, root, topic, config):
+    """Use the real object service with an unprovisioned bucket in the fixture."""
+    before = loop.status()
+    with patch.dict(os.environ, {"CLOSEDLOOP_S3_BUCKET": "closedloop-missing-" + uuid.uuid4().hex}):
+        broken = Loop(root)
+        try:
+            stream.consume(broken, "scale_ingress", topic, batch_size=4, stop_after=4,
+                           idle_timeout=30, staging_workers=4)
+        except broken.remote_objects.error as exc:
+            code = exc.response["Error"]["Code"]
+            require(code in ("404", "NoSuchBucket"), "Unexpected object storage rejection")
+        else:
+            raise AssertionError("Missing S3 bucket did not block ingestion")
+        finally:
+            broken.close()
+    after = loop.status()
+    require(all(after[name] == before[name] for name in ("stream_records", "events", "samples", "jobs")),
+            "Object failure committed a receipt, sample or quality job")
+    positions = stream.status(loop, "scale_ingress")[0]["partitions"]
+    require(len(positions) == 3 and all(row["next_offset"] == row["start_offset"] == 0 for row in positions),
+            "Object failure advanced the database checkpoint")
+    assert_uncommitted(config, topic)
+    return code
+
+
 def stream_case(loop, root, events):
     config = stream.kafka_config()
     topic, replay_topic = prepare_topics(config)
     sent = produce_fixture(config, topic, events)
+    object_error = reject_unavailable_bucket(loop, root, topic, config)
     process = multiprocessing.get_context("spawn").Process(target=crash_consumer, args=(root, topic))
     process.start()
     process.join(65)
@@ -144,7 +170,9 @@ def stream_case(loop, root, events):
     require(sorted(r["raw_hash"] for r in actual) == sorted(r["raw_hash"] for r in expected), "Replay altered Kafka key/value bytes")
     return {"partitions": len(state), "source_records": sent, "unique_events": len(events), "rejected": 4,
             "crash_after_database_commit_verified": True, "checkpoint_resume_verified": True,
-            "compacted_topic_rejected": True, "exact_replayed_records": 3}
+            "compacted_topic_rejected": True, "exact_replayed_records": 3,
+            "object_write_failure": {"s3_error_code": object_error, "checkpoint_unchanged": True,
+                                     "broker_offset_unchanged": True, "same_records_recovered": True}}
 
 
 def build_release(loop, events):

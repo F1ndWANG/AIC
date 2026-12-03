@@ -55,6 +55,7 @@ docker run -d --name "$benchmark" --network host \
   "$image" python -m closedloop.benchmark --external --records "${CLOSEDLOOP_HA_RECORDS:-400}" \
   --partitions 6 --replicas 3 --min-isr 2 --consumers 2 --workers 4 \
   --payload-bytes "${CLOSEDLOOP_HA_PAYLOAD_BYTES:-1024}" --batch-size 50 \
+  --staging-workers "${CLOSEDLOOP_HA_STAGING_WORKERS:-8}" --serial-reference \
   --fault-dir "$marker_dir" --output "$marker_dir/report.json"
 benchmark_created=1
 wait_marker fault-ready.json

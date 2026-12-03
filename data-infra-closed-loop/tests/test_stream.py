@@ -1,7 +1,9 @@
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from closedloop import maintenance, snapshot, stream
@@ -64,6 +66,59 @@ class StreamLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(LoopError, "archive limit"):
             stream.commit_batch(self.loop, "ingress", [self.record(1, b"x" * (stream.MAX_WIRE_BYTES + 1))])
         self.assertEqual(stream.position(self.loop, "ingress", 0)["next_offset"], 1)
+
+    def test_parallel_stage_keeps_partition_order_and_identity_policy(self):
+        second_staged = Event()
+        original_stage = stream.stage
+
+        def out_of_order(loop, record):
+            if record.offset == 0 and not second_staged.wait(5):
+                raise AssertionError("Records were not staged concurrently")
+            result = original_stage(loop, record)
+            if record.offset == 1:
+                second_staged.set()
+            return result
+
+        timings = {}
+        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(stream, "stage", side_effect=out_of_order):
+            result = stream.commit_batch(self.loop, "ingress", [
+                self.record(0, self.event), self.record(1, dict(self.event, features=[9, 8])),
+            ], staging_executor=executor, timings=timings)
+        self.assertEqual((result["accepted"], result["rejected"], result["offsets"]), (1, 1, {0: 2}))
+        self.assertEqual(stream.rejections(self.loop, "ingress", 0)[0]["record_offset"], 1)
+        self.assertEqual(self.loop.row("events", self.event["event_id"])["payload"], encode(self.event))
+        self.assertEqual(set(timings), {"object_staging_ns", "database_commit_ns"})
+
+    def test_partial_parallel_object_write_can_retry_without_advancing_offset(self):
+        gate = Barrier(2, timeout=5)
+        written = Event()
+        original_put = self.loop.put
+
+        def fail_one_write(value):
+            if "features" in value:
+                gate.wait()
+                if value["features"] == [9, 8]:
+                    if not written.wait(5):
+                        raise AssertionError("Successful object did not persist")
+                    raise OSError("test object write failed")
+                key = original_put(value)
+                written.set()
+                return key
+            return original_put(value)
+
+        batch = [self.record(0, self.event),
+                 self.record(1, dict(self.event, event_id="next", features=[9, 8]))]
+        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.loop, "put", side_effect=fail_one_write):
+            with self.assertRaisesRegex(OSError, "test object write failed"):
+                stream.commit_batch(self.loop, "ingress", batch, staging_executor=executor)
+        self.assertTrue(written.is_set())
+        self.assertEqual(stream.position(self.loop, "ingress", 0)["next_offset"], 0)
+        self.assertEqual(self.loop.status()["stream_records"], 0)
+        self.assertEqual(self.loop.status()["events"], 0)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            result = stream.commit_batch(self.loop, "ingress", batch, staging_executor=executor)
+        self.assertEqual((result["accepted"], result["offsets"]), (2, {0: 2}))
+        self.assertTrue(maintenance.integrity(self.loop)["passed"])
 
     def test_snapshot_restores_wire_bytes_fences_owners_and_enforces_replay_policy(self):
         payload = (" " + encode(self.event) + "\n").encode()

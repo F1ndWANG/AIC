@@ -1,5 +1,9 @@
 """Optional infrastructure adapters. Local execution needs no extra packages."""
 import os
+from threading import Lock
+
+
+_S3_CLIENT_LOCK = Lock()
 
 
 class Postgres:
@@ -106,11 +110,14 @@ class S3Objects:
         self.bucket = bucket
         prefix = os.environ.get("CLOSEDLOOP_S3_PREFIX", "closedloop").strip("/")
         self.prefix = prefix + "/" if prefix else ""
-        self.client = boto3.client(
-            "s3", endpoint_url=os.environ.get("CLOSEDLOOP_S3_ENDPOINT") or None,
-            config=Config(connect_timeout=5, read_timeout=30,
-                          retries={"total_max_attempts": 3}),
-        )
+        # boto3's default session constructs clients serially. The resulting
+        # low-level client can be shared by the consumer's writer threads.
+        with _S3_CLIENT_LOCK:
+            self.client = boto3.client(
+                "s3", endpoint_url=os.environ.get("CLOSEDLOOP_S3_ENDPOINT") or None,
+                config=Config(connect_timeout=5, read_timeout=30,
+                              max_pool_connections=16, retries={"total_max_attempts": 3}),
+            )
 
     def read(self, key):
         try:

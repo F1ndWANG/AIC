@@ -11,6 +11,7 @@ import re
 import signal
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,8 @@ from .core import Loop, LoopError, digest, encode, identifier, now, timestamp
 
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_BATCH_BYTES = 16 * 1024 * 1024
+MAX_STAGING_WORKERS = 16
+DEFAULT_S3_STAGING_WORKERS = 8
 STREAM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 TOPIC = re.compile(r"[A-Za-z0-9_.-]{1,249}")
 
@@ -184,12 +187,19 @@ def bounded_batches(records):
         yield batch
 
 
-def commit_batch(loop, stream_id, records):
+def commit_batch(loop, stream_id, records, *, staging_executor=None, timings=None):
     if not isinstance(records,(list,tuple)) or not 1<=len(records)<=1000:
         raise LoopError("Stream batch must contain 1–1000 records")
     if sum(map(wire_size,records))>MAX_BATCH_BYTES:
         raise LoopError("Stream batch exceeds 16 MiB")
-    staged=[stage(loop,record) for record in records]
+    started = time.monotonic_ns()
+    if staging_executor is None:
+        staged = [stage(loop, record) for record in records]
+    else:
+        # Threads only validate/hash and write immutable objects. map returns
+        # results in input order, regardless of remote PUT completion order.
+        staged = list(staging_executor.map(lambda record: stage(loop, record), records))
+    prepared_at = time.monotonic_ns()
     summary={"accepted":0,"rejected":0,"replayed_offsets":0,"offsets":{}}
     with loop.transaction(ingress=True):
         source(loop,stream_id)
@@ -239,6 +249,9 @@ def commit_batch(loop, stream_id, records):
                             (state["next_offset"],state["accepted_count"],state["rejected_count"],state["gap_offsets"],now(),stream_id,partition))
             summary["offsets"][partition]=state["next_offset"]
         loop.audit("stream_batch_committed",stream_id,summary)
+    if timings is not None:
+        timings["object_staging_ns"] = prepared_at - started
+        timings["database_commit_ns"] = time.monotonic_ns() - prepared_at
     return summary
 
 
@@ -330,10 +343,15 @@ class KafkaAcknowledgementError(LoopError):
 
 
 def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=None,
-            allow_retained_start=False,stopped=None,after_durable=None,on_assignment=None):
+            allow_retained_start=False,stopped=None,after_durable=None,on_assignment=None,
+            staging_workers=None,on_batch=None):
     from confluent_kafka import Consumer, KafkaException, TopicPartition
     if not 1<=batch_size<=1000 or (stop_after is not None and stop_after<=0) or (idle_timeout is not None and idle_timeout<=0):
         raise LoopError("Invalid consumer batch or termination settings")
+    if staging_workers is None:
+        staging_workers = DEFAULT_S3_STAGING_WORKERS if loop.remote_objects else 1
+    if type(staging_workers) is not int or not 1 <= staging_workers <= MAX_STAGING_WORKERS:
+        raise LoopError(f"Staging workers must be between 1 and {MAX_STAGING_WORKERS}")
     config=kafka_config()
     cluster,topic_id=inspect_topic(config,topic)
     bind(loop,stream_id,topic,cluster,topic_id,allow_retained_start)
@@ -376,13 +394,16 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
     totals={"records":0,"accepted":0,"rejected":0,"replayed_offsets":0}
     last=time.monotonic()
     stopped=stopped or Event()
+    executor = ThreadPoolExecutor(max_workers=staging_workers, thread_name_prefix="stream-object") if staging_workers > 1 else None
     try:
         consumer.subscribe([topic],on_assign=on_assign,on_revoke=on_revoke,on_lost=on_revoke)
         while not stopped.is_set() and (stop_after is None or totals["records"]<stop_after):
             if time.monotonic()-last_identity>=60:
                 check_identity()
             count=batch_size if stop_after is None else min(batch_size,stop_after-totals["records"])
+            fetch_started = time.monotonic_ns()
             messages=consumer.consume(num_messages=min(count,128),timeout=1.0)
+            fetch_ns = time.monotonic_ns() - fetch_started
             if not messages:
                 if idle_timeout is not None and time.monotonic()-last>=idle_timeout:
                     break
@@ -395,18 +416,31 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
                     raise LoopError("Kafka record lacks current assignment")
                 records.append(Record(message.partition(),message.offset(),message.value(),message.key(),owners[message.partition()]))
             for batch in bounded_batches(records):
-                report=commit_batch(loop,stream_id,batch)
+                timings = {} if on_batch else None
+                report=commit_batch(loop,stream_id,batch,staging_executor=executor,timings=timings)
                 if after_durable is not None:
                     after_durable(report)
                 offsets=[TopicPartition(topic,p,n) for p,n in report["offsets"].items()]
-                acknowledged=consumer.commit(offsets=offsets,asynchronous=False)
-                if acknowledged is None or any(p.error for p in acknowledged):
-                    raise KafkaAcknowledgementError("Kafka acknowledgement failed; durable checkpoint retained")
+                ack_started = time.monotonic_ns()
+                ack_ok = False
+                try:
+                    acknowledged=consumer.commit(offsets=offsets,asynchronous=False)
+                    if acknowledged is None or any(p.error for p in acknowledged):
+                        raise KafkaAcknowledgementError("Kafka acknowledgement failed; durable checkpoint retained")
+                    ack_ok = True
+                finally:
+                    if on_batch:
+                        on_batch({**timings, "records": len(batch), "replayed_offsets": report["replayed_offsets"],
+                                  "fetch_ns": fetch_ns, "kafka_ack_ns": time.monotonic_ns() - ack_started,
+                                  "kafka_ack_ok": ack_ok})
+                        fetch_ns = 0
                 totals["records"]+=len(batch)
                 for key in ("accepted","rejected","replayed_offsets"):
                     totals[key]+=report[key]
             last=time.monotonic()
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         try:
             consumer.close()
         finally:
@@ -512,6 +546,7 @@ def main():
     c=sub.add_parser("consume")
     c.add_argument("--stream-id",required=True);c.add_argument("--topic",required=True)
     c.add_argument("--batch-size",type=int,default=100);c.add_argument("--idle-timeout",type=float)
+    c.add_argument("--staging-workers", type=int, help="Concurrent object writers (S3 default: 8; filesystem default: 1)")
     c.add_argument("--allow-retained-start",action="store_true")
     c=sub.add_parser("publish-jsonl");c.add_argument("--topic",required=True);c.add_argument("file")
     c=sub.add_parser("status");c.add_argument("--stream-id")
@@ -531,7 +566,8 @@ def main():
                 for sig in (signal.SIGINT,signal.SIGTERM):
                     signal.signal(sig,lambda *_:stopped.set())
                 result=consume(loop,args.stream_id,args.topic,args.batch_size,idle_timeout=args.idle_timeout,
-                               allow_retained_start=args.allow_retained_start,stopped=stopped)
+                               allow_retained_start=args.allow_retained_start,stopped=stopped,
+                               staging_workers=args.staging_workers)
             elif args.command=="status": result=status(loop,args.stream_id)
             elif args.command=="rejections": result=rejections(loop,args.stream_id,args.partition,args.start,args.limit)
             else: result=replay(loop,args.stream_id,args.partition,args.start,args.end,args.to_topic,args.limit)
