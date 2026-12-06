@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from . import contracts, lake, maintenance, snapshot, stream
 from .core import Loop, LoopError, encode, now
+from .stream_metadata import RECEIPT_INSERT
 
 
 def require(condition, reason):
@@ -248,6 +249,67 @@ def restore_case(loop, folder, release, catalog):
             "receipt_integrity": restored["integrity"]["passed"]}
 
 
+def postgres_batch_case(loop, root):
+    from psycopg.errors import ForeignKeyViolation
+
+    stream_id = "scale_postgres_batch"
+    stream.bind(loop, stream_id, "batch-fixture", "fixture-cluster", "fixture-topic")
+    owners = [stream.assign(loop, stream_id, partition, 0, 10)[1] for partition in (0, 1)]
+    shared = event(1000)
+
+    def record(partition, offset, payload):
+        return stream.Record(partition, offset, encode(payload).encode(), b"batch-key", owners[partition])
+
+    first = record(0, 0, shared)
+    before = loop.status()
+    insert_values = loop.db.insert_values
+
+    def reject_receipt(prefix, rows):
+        if prefix == RECEIPT_INSERT:
+            rows = [row[:7] + ("absent-fixture-sample",) + row[8:] for row in rows]
+        return insert_values(prefix, rows)
+
+    # Make the real PostgreSQL receipt INSERT fail after all event metadata INSERTs.
+    with patch.object(loop.db, "insert_values", side_effect=reject_receipt):
+        try:
+            stream.commit_batch(loop, stream_id, [first])
+        except ForeignKeyViolation:
+            pass
+        else:
+            raise AssertionError("Database did not reject the invalid receipt")
+    after = loop.status()
+    require(all(before[key] == after[key] for key in ("events", "samples", "jobs", "stream_records", "audit")),
+            "Receipt failure left partially committed metadata")
+    require(stream.position(loop, stream_id, 0)["next_offset"] == 0, "Receipt failure advanced the checkpoint")
+
+    other = event(1001)
+    third = event(1002)
+    gate = Barrier(2, timeout=20)
+
+    def concurrent_batch(records):
+        client = Loop(root)
+        try:
+            gate.wait()
+            timings = {}
+            result = stream.commit_batch(client, stream_id, records, timings=timings)
+            return result, timings["database_statements"]
+        finally:
+            client.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        left = executor.submit(concurrent_batch, [first, first, record(0, 1, other)])
+        right = executor.submit(concurrent_batch, [record(1, 0, other), record(1, 1, shared), record(1, 2, third)])
+        first_report, first_statements = left.result(timeout=30)
+        second_report, second_statements = right.result(timeout=30)
+    require(first_report == {"accepted": 2, "rejected": 0, "replayed_offsets": 1, "offsets": {0: 2}} and
+            second_report == {"accepted": 3, "rejected": 0, "replayed_offsets": 0, "offsets": {1: 3}},
+            "The concurrent grouped receipts differ from their partition order")
+    require(loop.status()["events"] - before["events"] == 3, "Overlapping PostgreSQL batches registered duplicate events")
+    require(max(first_statements, second_statements) <= 17, "Batch registration used unexpected extra statements")
+    return {"foreign_key_rollback_verified": True, "overlapping_partitions_verified": True,
+            "unique_events": 3, "record_receipts": 5, "statements_per_batch": [first_statements, second_statements]}
+
+
 def main():
     required = ("CLOSEDLOOP_POSTGRES_DSN", "CLOSEDLOOP_S3_BUCKET", "CLOSEDLOOP_KAFKA_BOOTSTRAP", "CLOSEDLOOP_ICEBERG_CATALOG_URI")
     require(all(os.getenv(name) for name in required), "Configure isolated external test resources")
@@ -277,10 +339,12 @@ def main():
                     pass
                 else:
                     raise AssertionError("Revoked data remained readable through a governed entry point")
+            grouped_metadata = postgres_batch_case(loop, root)
             integrity = maintenance.integrity(loop)
             require(integrity["passed"], "Stream/lake ledger integrity failed")
             print(json.dumps({"postgres_concurrent_unique_events": count, "kafka": kafka, "iceberg": iceberg,
-                              "restore": restored, "revocation_verified": True, "integrity": integrity}, indent=2))
+                              "postgresql_batch_commit": grouped_metadata, "restore": restored,
+                              "revocation_verified": True, "integrity": integrity}, indent=2))
         finally:
             loop.close()
 

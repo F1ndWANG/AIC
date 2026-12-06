@@ -17,6 +17,7 @@ class Postgres:
 
         self.idle = TransactionStatus.IDLE
         self.connection = psycopg.connect(dsn, autocommit=True, row_factory=dict_row)
+        self.statements = 0
         version = hashlib.sha256(("pg-adapter-v2:" + schema).encode()).hexdigest()
         try:
             try:
@@ -42,27 +43,35 @@ class Postgres:
         if sql == "BEGIN IMMEDIATE":
             if self.connection.info.transaction_status != self.idle:
                 return
-            self.connection.execute("BEGIN")
+            self.execute("BEGIN")
             try:
-                self.connection.execute("SELECT pg_advisory_xact_lock(826174211)")
+                self.execute("SELECT pg_advisory_xact_lock(826174211)")
             except Exception:
                 self.rollback()
                 raise
             return
+        self.statements += 1
         return self.connection.execute(sql.replace("?", "%s"), parameters)
+
+    def insert_values(self, prefix, rows):
+        """Send a bounded list of rows as a single parameterized INSERT."""
+        if rows:
+            placeholders = "(" + ",".join("?" for _ in rows[0]) + ")"
+            sql = prefix + ",".join([placeholders] * len(rows))
+            self.execute(sql, [value for row in rows for value in row])
 
     def executemany(self, sql, rows):
         with self.connection.cursor() as cursor:
             cursor.executemany(sql.replace("?", "%s"), rows)
 
     def begin_queue(self):
-        self.connection.execute("BEGIN")
+        self.execute("BEGIN")
 
     def begin_ingress(self):
         """Concurrent ingress; exclusive governance transactions still fence all writers."""
-        self.connection.execute("BEGIN")
+        self.execute("BEGIN")
         try:
-            self.connection.execute("SELECT pg_advisory_xact_lock_shared(826174211)")
+            self.execute("SELECT pg_advisory_xact_lock_shared(826174211)")
         except Exception:
             self.rollback()
             raise
@@ -74,9 +83,9 @@ class Postgres:
         keys = {int.from_bytes(hashlib.sha256(value.encode()).digest()[:4], "big", signed=True)
                 for value in event_ids}
         if keys:
-            self.connection.execute(
+            self.execute(
                 "SELECT pg_advisory_xact_lock(826174212, ordered.event_key) "
-                "FROM (SELECT unnest(%s::integer[]) AS event_key ORDER BY event_key) AS ordered",
+                "FROM (SELECT unnest(?::integer[]) AS event_key ORDER BY event_key) AS ordered",
                 (sorted(keys),),
             )
 
@@ -91,10 +100,10 @@ class Postgres:
             self.commit()
 
     def commit(self):
-        self.connection.execute("COMMIT")
+        self.execute("COMMIT")
 
     def rollback(self):
-        self.connection.execute("ROLLBACK")
+        self.execute("ROLLBACK")
 
     def close(self):
         self.connection.close()

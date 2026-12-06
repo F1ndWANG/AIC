@@ -19,6 +19,7 @@ from threading import Event
 from typing import Optional
 
 from .core import Loop, LoopError, digest, encode, identifier, now, timestamp
+from .stream_metadata import BatchMetadata, RowMetadata, lock_partitions
 
 MAX_WIRE_BYTES = 2 * 1024 * 1024
 MAX_BATCH_BYTES = 16 * 1024 * 1024
@@ -187,7 +188,7 @@ def bounded_batches(records):
         yield batch
 
 
-def commit_batch(loop, stream_id, records, *, staging_executor=None, timings=None):
+def commit_batch(loop, stream_id, records, *, staging_executor=None, timings=None, row_sql=False):
     if not isinstance(records,(list,tuple)) or not 1<=len(records)<=1000:
         raise LoopError("Stream batch must contain 1–1000 records")
     if sum(map(wire_size,records))>MAX_BATCH_BYTES:
@@ -200,21 +201,27 @@ def commit_batch(loop, stream_id, records, *, staging_executor=None, timings=Non
         # results in input order, regardless of remote PUT completion order.
         staged = list(staging_executor.map(lambda record: stage(loop, record), records))
     prepared_at = time.monotonic_ns()
+    bulk_sql = hasattr(loop.db, "insert_values") and not row_sql
+    statement_start = getattr(loop.db, "statements", None)
     summary={"accepted":0,"rejected":0,"replayed_offsets":0,"offsets":{}}
     with loop.transaction(ingress=True):
         source(loop,stream_id)
-        states={p:position(loop,stream_id,p,for_update=True) for p in sorted({record.partition for record in records})}
+        partitions = sorted({record.partition for record in records})
+        if bulk_sql:
+            states = lock_partitions(loop.db, stream_id, partitions)
+        else:
+            states = {p: position(loop, stream_id, p, for_update=True) for p in partitions}
         for record in records:
-            state=states[record.partition]
+            state=states.get(record.partition)
             if not state or state["owner_token"]!=record.owner:
                 raise LoopError("Stale stream partition owner")
         if hasattr(loop.db,"lock_events"):
             loop.db.lock_events(item[1]["event_id"] for item in staged if item[1] is not None)
+        metadata = BatchMetadata(loop, stream_id, staged) if bulk_sql else RowMetadata(loop, stream_id)
         for record,prepared,rejection,raw_hash,value_sha256 in staged:
             partition=record.partition
             state=states[partition]
-            old=loop.db.execute("SELECT * FROM stream_records WHERE stream_id=? AND partition_id=? AND record_offset=?",
-                               (stream_id,partition,record.offset)).fetchone()
+            old=metadata.receipt(partition, record.offset)
             if old:
                 if old["raw_hash"]!=raw_hash or old["value_sha256"]!=value_sha256 or record.offset>=state["next_offset"]:
                     raise LoopError("Source offset was reused or ledger is inconsistent")
@@ -225,33 +232,25 @@ def commit_batch(loop, stream_id, records, *, staging_executor=None, timings=Non
             event_id=prepared["event_id"] if prepared else None
             sample_id=None
             if prepared and not rejection:
-                existing=loop.db.execute("SELECT digest FROM events WHERE id=?",(event_id,)).fetchone()
-                if existing and existing["digest"]!=prepared["digest"]:
-                    rejection="event_identity_conflict"
-                elif (not existing and os.getenv("CLOSEDLOOP_REQUIRE_CONTRACT")=="1" and
-                      not loop.db.execute("SELECT 1 FROM feature_contracts WHERE name=?",(prepared["feature_schema"],)).fetchone()):
-                    rejection="unknown_contract"
-                else:
-                    sample_id=loop.save_prepared([prepared], event_locks_held=True)[0]
+                sample_id, rejection = metadata.accept(prepared)
             outcome="REJECTED" if rejection else "ACCEPTED"
             if not rejection and sample_id is None:
                 raise LoopError("Stream record has no outcome")
-            loop.db.execute("INSERT INTO stream_records VALUES(?,?,?,?,?,?,?,?,?,?)",
-                            (stream_id,partition,record.offset,raw_hash,value_sha256,outcome,event_id,sample_id,rejection,now()))
+            metadata.add((stream_id, partition, record.offset, raw_hash, value_sha256, outcome,
+                          event_id, sample_id, rejection, now()))
             state["gap_offsets"]+=record.offset-state["next_offset"]
             state["next_offset"]=record.offset+1
             counter="rejected" if rejection else "accepted"
             state[counter+"_count"]+=1
             summary[counter]+=1
-        for partition,state in states.items():
-            loop.db.execute("UPDATE stream_partitions SET next_offset=?,accepted_count=?,rejected_count=?,gap_offsets=?,updated=? "
-                            "WHERE stream_id=? AND partition_id=?",
-                            (state["next_offset"],state["accepted_count"],state["rejected_count"],state["gap_offsets"],now(),stream_id,partition))
-            summary["offsets"][partition]=state["next_offset"]
+        metadata.finish(states)
+        summary["offsets"] = {partition: state["next_offset"] for partition, state in states.items()}
         loop.audit("stream_batch_committed",stream_id,summary)
     if timings is not None:
         timings["object_staging_ns"] = prepared_at - started
         timings["database_commit_ns"] = time.monotonic_ns() - prepared_at
+        if statement_start is not None:
+            timings["database_statements"] = loop.db.statements - statement_start
     return summary
 
 
@@ -344,7 +343,7 @@ class KafkaAcknowledgementError(LoopError):
 
 def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=None,
             allow_retained_start=False,stopped=None,after_durable=None,on_assignment=None,
-            staging_workers=None,on_batch=None):
+            staging_workers=None,on_batch=None,row_sql=False):
     from confluent_kafka import Consumer, KafkaException, TopicPartition
     if not 1<=batch_size<=1000 or (stop_after is not None and stop_after<=0) or (idle_timeout is not None and idle_timeout<=0):
         raise LoopError("Invalid consumer batch or termination settings")
@@ -417,7 +416,7 @@ def consume(loop,stream_id,topic,batch_size=100,stop_after=None,idle_timeout=Non
                 records.append(Record(message.partition(),message.offset(),message.value(),message.key(),owners[message.partition()]))
             for batch in bounded_batches(records):
                 timings = {} if on_batch else None
-                report=commit_batch(loop,stream_id,batch,staging_executor=executor,timings=timings)
+                report=commit_batch(loop,stream_id,batch,staging_executor=executor,timings=timings,row_sql=row_sql)
                 if after_durable is not None:
                     after_durable(report)
                 offsets=[TopicPartition(topic,p,n) for p,n in report["offsets"].items()]
@@ -547,6 +546,7 @@ def main():
     c.add_argument("--stream-id",required=True);c.add_argument("--topic",required=True)
     c.add_argument("--batch-size",type=int,default=100);c.add_argument("--idle-timeout",type=float)
     c.add_argument("--staging-workers", type=int, help="Concurrent object writers (S3 default: 8; filesystem default: 1)")
+    c.add_argument("--row-sql", action="store_true", help="Use reference row-wise SQL for PostgreSQL")
     c.add_argument("--allow-retained-start",action="store_true")
     c=sub.add_parser("publish-jsonl");c.add_argument("--topic",required=True);c.add_argument("file")
     c=sub.add_parser("status");c.add_argument("--stream-id")
@@ -567,7 +567,7 @@ def main():
                     signal.signal(sig,lambda *_:stopped.set())
                 result=consume(loop,args.stream_id,args.topic,args.batch_size,idle_timeout=args.idle_timeout,
                                allow_retained_start=args.allow_retained_start,stopped=stopped,
-                               staging_workers=args.staging_workers)
+                               staging_workers=args.staging_workers,row_sql=args.row_sql)
             elif args.command=="status": result=status(loop,args.stream_id)
             elif args.command=="rejections": result=rejections(loop,args.stream_id,args.partition,args.start,args.limit)
             else: result=replay(loop,args.stream_id,args.partition,args.start,args.end,args.to_topic,args.limit)

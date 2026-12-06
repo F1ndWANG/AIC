@@ -52,10 +52,10 @@ docker run -d --name "$benchmark" --network host \
   -e CLOSEDLOOP_POSTGRES_DSN -e CLOSEDLOOP_S3_ENDPOINT -e CLOSEDLOOP_S3_BUCKET -e CLOSEDLOOP_S3_PREFIX \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_DEFAULT_REGION \
   -e CLOSEDLOOP_KAFKA_BOOTSTRAP -e CLOSEDLOOP_REQUIRE_CONTRACT=1 \
-  "$image" python -m closedloop.benchmark --external --records "${CLOSEDLOOP_HA_RECORDS:-400}" \
+  "$image" python -m closedloop.benchmark --external --records "${CLOSEDLOOP_HA_RECORDS:-600}" \
   --partitions 6 --replicas 3 --min-isr 2 --consumers 2 --workers 4 \
   --payload-bytes "${CLOSEDLOOP_HA_PAYLOAD_BYTES:-1024}" --batch-size 50 \
-  --staging-workers "${CLOSEDLOOP_HA_STAGING_WORKERS:-8}" --serial-reference \
+  --staging-workers "${CLOSEDLOOP_HA_STAGING_WORKERS:-8}" --row-sql-reference \
   --fault-dir "$marker_dir" --output "$marker_dir/report.json"
 benchmark_created=1
 wait_marker fault-ready.json

@@ -75,6 +75,10 @@ def get(loop, name, required=True):
         if required:
             raise LoopError("Feature contract is not registered: "+str(name))
         return None
+    return decode_registered(name, row)
+
+
+def decode_registered(name, row):
     definition=json.loads(row["definition"])
     if digest(row["definition"].encode())!=row["sha256"] or definition.get("schema")!=name:
         raise LoopError("Feature contract integrity check failed")

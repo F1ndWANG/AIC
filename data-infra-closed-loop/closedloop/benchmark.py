@@ -80,7 +80,7 @@ def topic_topology(admin, topic):
 
 
 @contextmanager
-def running_pipeline(root, stream_id, topic, consumers, workers, batch_size, staging_workers):
+def running_pipeline(root, stream_id, topic, consumers, workers, batch_size, staging_workers, row_sql=False):
     from confluent_kafka import KafkaException
     stopped = Event()
     restarts = [[] for _ in range(consumers)]
@@ -113,7 +113,7 @@ def running_pipeline(root, stream_id, topic, consumers, workers, batch_size, sta
             try:
                 stream.consume(loop, stream_id, topic, batch_size=batch_size, stopped=stopped,
                                on_assignment=lambda partitions: assigned(index, partitions),
-                               staging_workers=staging_workers, on_batch=on_batch)
+                               staging_workers=staging_workers, on_batch=on_batch, row_sql=row_sql)
                 return
             except (KafkaException, TimeoutError, stream.KafkaAcknowledgementError) as exc:
                 restarts[index].append(type(exc).__name__)
@@ -252,7 +252,9 @@ def verify_receipts(loop, stream_id, expected):
 
 def summarize_batches(batches):
     domains = ("fetch_ns", "object_staging_ns", "database_commit_ns", "kafka_ack_ns")
+    statements = [batch["database_statements"] for batch in batches]
     return {"batches": len(batches), "ack_failures": sum(not batch["kafka_ack_ok"] for batch in batches),
+            "database_statements": sum(statements), "max_statements_per_batch": max(statements),
             "cumulative_stage_ms": {field.removesuffix("_ns"): round(sum(batch[field] for batch in batches) / 1_000_000, 3)
                                     for field in domains},
             "batch_p95_stage_ms": {field.removesuffix("_ns"): percentile_ms([batch[field] for batch in batches])["p95"]
@@ -299,11 +301,11 @@ def run(loop, args, fault_dir):
                            "consumers": args.consumers, "quality_workers": args.workers,
                            "consumer_batch_size": args.batch_size, "payload_bytes": args.payload_bytes,
                            "observer_poll_ms": args.poll_ms, "staging_workers_per_consumer": args.staging_workers,
-                           "serial_reference": args.serial_reference}, "phases": []}
+                           "serial_reference": args.serial_reference, "row_sql_reference": args.row_sql_reference}, "phases": []}
     expected = {}
     wait_for("full replica synchronization", fully_replicated, args.timeout)
 
-    def run_phase(name, check, batch_timings, start_index, staging_workers):
+    def run_phase(name, check, batch_timings, start_index, staging_workers, row_sql=False):
         result, receipts = phase(loop.root, producer, topic, name, f"{stream_id}_{name}", args, check)
         expected.update(receipts)
         verify_receipts(loop, stream_id, expected)
@@ -313,17 +315,21 @@ def run(loop, args, fault_dir):
             return batches if sum(batch["records"] - batch["replayed_offsets"] for batch in batches) >= args.records else None
 
         batches = wait_for("batch timing observations", logged, args.timeout, check)
-        result.update(staging_workers=staging_workers, consumer_batch_timings=summarize_batches(batches))
+        result.update(staging_workers=staging_workers, sql_mode="row" if row_sql else "batched",
+                      consumer_batch_timings=summarize_batches(batches))
         report["phases"].append(result)
         print(json.dumps({"benchmark_phase_complete": name, "verified_records": len(expected),
                           "measurements": result}), file=sys.stderr, flush=True)
         return start_index + len(batches)
 
-    if args.serial_reference:
-        with running_pipeline(loop.root, stream_id, topic, args.consumers, args.workers, args.batch_size, 1) as reference:
+    if args.serial_reference or args.row_sql_reference:
+        reference_name = "row_sql_reference" if args.row_sql_reference else "serial_reference"
+        reference_workers = args.staging_workers if args.row_sql_reference else 1
+        with running_pipeline(loop.root, stream_id, topic, args.consumers, args.workers, args.batch_size,
+                              reference_workers, row_sql=args.row_sql_reference) as reference:
             check, _, covered, batch_timings = reference
-            wait_for("serial consumer group assignment", lambda: covered(args.partitions), args.timeout, check)
-            run_phase("serial_reference", check, batch_timings, 0, 1)
+            wait_for("reference consumer group assignment", lambda: covered(args.partitions), args.timeout, check)
+            run_phase(reference_name, check, batch_timings, 0, reference_workers, row_sql=args.row_sql_reference)
 
     with running_pipeline(loop.root, stream_id, topic, args.consumers, args.workers, args.batch_size, args.staging_workers) as pipeline:
         check, restarts, covered, batch_timings = pipeline
@@ -389,12 +395,15 @@ def run(loop, args, fault_dir):
         report["consumer_restarts"] = [len(errors) for errors in restarts]
     report["verified_unique_events"] = len(expected)
     report["producer_receipts_match_database"] = True
-    if args.serial_reference:
-        serial, parallel = report["phases"][:2]
+    if args.serial_reference or args.row_sql_reference:
+        reference, candidate = report["phases"][:2]
+        reference_profile, candidate_profile = [phase["consumer_batch_timings"] for phase in (reference, candidate)]
         report["comparison"] = {
-            "ready_throughput_ratio": round(parallel["ready_records_per_second"] / serial["ready_records_per_second"], 3),
-            "ledger_p95_change_ms": round(parallel["ledger_visible_ms"]["p95"] - serial["ledger_visible_ms"]["p95"], 3),
-            "quality_p95_change_ms": round(parallel["quality_ready_ms"]["p95"] - serial["quality_ready_ms"]["p95"], 3),
+            "reference_phase": reference["phase"],
+            "ready_throughput_ratio": round(candidate["ready_records_per_second"] / reference["ready_records_per_second"], 3),
+            "ledger_p95_change_ms": round(candidate["ledger_visible_ms"]["p95"] - reference["ledger_visible_ms"]["p95"], 3),
+            "quality_p95_change_ms": round(candidate["quality_ready_ms"]["p95"] - reference["quality_ready_ms"]["p95"], 3),
+            "database_statements_saved": reference_profile["database_statements"] - candidate_profile["database_statements"],
         }
     return report
 
@@ -410,7 +419,9 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--staging-workers", type=int, default=stream.DEFAULT_S3_STAGING_WORKERS)
-    parser.add_argument("--serial-reference", action="store_true", help="Compare a serial staging phase on the same infrastructure")
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--serial-reference", action="store_true", help="Compare a serial object staging phase")
+    reference.add_argument("--row-sql-reference", action="store_true", help="Compare row-wise SQL with batched SQL at the same object concurrency")
     parser.add_argument("--payload-bytes", type=int, default=1024)
     parser.add_argument("--poll-ms", type=int, default=100)
     parser.add_argument("--timeout", type=int, default=90, help="Deadline in seconds for each phase or wait")

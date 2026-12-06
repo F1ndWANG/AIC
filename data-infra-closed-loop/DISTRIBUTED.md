@@ -44,6 +44,8 @@ docker compose --profile scale exec -T --index 1 stream \
 
 S3 接入默认在每个消费者内用 8 个线程校验并写入一批消息的内容寻址对象。本地文件默认串行。`consume --staging-workers N` 可在 1–16 间调整。批内对象全部写入后，消费者按原顺序登记事件、拒绝记录和位点。单个对象写入失败会阻断该批提交，已成功写入的不可变对象在重试时按摘要复用。CI 使用不可达的本机端口让 S3 SDK 产生连接错误，并在切回真实对象服务后从原位点消费。 [Boto3 低层客户端并发说明](https://docs.aws.amazon.com/boto3/latest/guide/clients.html)
 
+PostgreSQL 在同一事务内批量锁定分区、查找既有回执、查询事件摘要与契约，再按依赖顺序批量写入事件、样本、用途、任务、审计和回执。分区位点随本批回执提交。批内按消息顺序处理冲突和重放。SQLite 继续逐行写入，PostgreSQL 可用 `consume --row-sql` 启用逐行参考路径。 [PostgreSQL 16 `INSERT`](https://www.postgresql.org/docs/16/sql-insert.html)
+
 为真实集群配置 `CLOSEDLOOP_POSTGRES_DSN`、共享对象存储以及 `CLOSEDLOOP_KAFKA_BOOTSTRAP`。TLS 和 SASL 可通过 `CLOSEDLOOP_KAFKA_SECURITY_JSON` 传入 `security.protocol`、`sasl.mechanisms`、`sasl.username`、`sasl.password` 及 TLS 文件路径。使用稳定 ID 启动和检查消费进度。
 
 ```bash
@@ -112,6 +114,6 @@ docker build --build-arg INCLUDE_SCALE=1 -t closedloop-acceptance .
 bash ops/ha-drill.sh closedloop-acceptance runtime/ha-benchmark.json
 ```
 
-演练在同一个 topic 和同一套服务上依次运行串行对象写入、并发对象写入、单 broker 离线及副本恢复四个阶段。每阶段默认 400 条 1 KiB 合成消息，使用 `acks=all`、3 副本和最少 2 个同步副本。比较阶段保持分区数、消费者数、质检 Worker 数量和批大小一致。脚本停止分区 0 的实际 leader，在 broker 离线时继续接入，并在重启后核对 ISR 恢复为 3 个副本。对账逐条比较 Kafka 回执与数据库的分区、offset、摘要及质检状态。可通过 `CLOSEDLOOP_HA_RECORDS`、`CLOSEDLOOP_HA_PAYLOAD_BYTES` 和 `CLOSEDLOOP_HA_STAGING_WORKERS` 调整测试规模与对象并发。 [Kafka topic 配置](https://kafka.apache.org/40/generated/topic_config.html)
+演练在同一个 topic 和同一套服务上依次运行逐行 SQL、批量 SQL、单 broker 离线及副本恢复四个阶段。每阶段默认 600 条 1 KiB 合成消息，使用 `acks=all`、3 副本和最少 2 个同步副本。前两阶段保持分区数、消费者数、每个消费者的对象写入线程数、质检 Worker 数量和批大小一致。脚本停止分区 0 的实际 leader，在 broker 离线时继续接入，并在重启后核对 ISR 恢复为 3 个副本。对账逐条比较 Kafka 回执与数据库的分区、offset、摘要及质检状态。可通过 `CLOSEDLOOP_HA_RECORDS`、`CLOSEDLOOP_HA_PAYLOAD_BYTES` 和 `CLOSEDLOOP_HA_STAGING_WORKERS` 调整测试规模与对象并发。 [Kafka topic 配置](https://kafka.apache.org/40/generated/topic_config.html)
 
-JSON 报告给出生产者回执、数据库可见和质检 READY 的 p50、p95、p99 及最大延迟，并报告拉取等待、对象准备、数据库事务和 Kafka offset 确认的每批 P95。各消费者累计阶段耗时可重叠，端到端吞吐使用首条投递准备至最后一条 READY 的实际经过时间。数据库与质检读数以轮询首次观测为准，包含默认 100 ms 的采样粒度。串行与并发对比为同一主机上的顺序合成突发测试。CI Summary 提供主要结果，`kafka-ha-benchmark` 保留完整 JSON。 [Data Infra CI](https://github.com/F1ndWANG/AIC/actions/workflows/data-infra-ci.yml)
+JSON 报告给出生产者回执、数据库可见和质检 READY 的 p50、p95、p99 及最大延迟，并报告拉取等待、对象准备、数据库事务和 Kafka offset 确认的每批 P95。SQL 语句计数只覆盖消费者的元数据入账事务，包含开关事务、锁、查询和写入。各消费者累计阶段耗时可重叠，端到端吞吐使用首条投递准备至最后一条 READY 的实际经过时间。数据库与质检读数以轮询首次观测为准，包含默认 100 ms 的采样粒度。逐行与批量 SQL 对比为同一主机上的顺序合成突发测试。CI Summary 提供主要结果，`kafka-ha-benchmark` 保留完整 JSON。 [Data Infra CI](https://github.com/F1ndWANG/AIC/actions/workflows/data-infra-ci.yml)

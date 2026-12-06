@@ -137,12 +137,13 @@ jobs:
 
           report = json.loads(Path("runtime/ha-benchmark.json").read_text())
           print("## Kafka ingress and quality throughput\n")
-          print("| Phase | Object writers per consumer | READY records/s | Ledger P95 (ms) | READY P95 (ms) | Object staging batch P95 (ms) |")
-          print("| --- | ---: | ---: | ---: | ---: | ---: |")
+          print("| Phase | SQL mode | SQL statements | DB batch P95 (ms) | Ledger P95 (ms) | READY records/s |")
+          print("| --- | --- | ---: | ---: | ---: | ---: |")
           for phase in report["phases"]:
-              staging = phase["consumer_batch_timings"]["batch_p95_stage_ms"]["object_staging"]
-              print(f'| {phase["phase"]} | {phase["staging_workers"]} | {phase["ready_records_per_second"]:.2f} | '
-                    f'{phase["ledger_visible_ms"]["p95"]:.1f} | {phase["quality_ready_ms"]["p95"]:.1f} | {staging:.1f} |')
+              profile = phase["consumer_batch_timings"]
+              db_p95 = profile["batch_p95_stage_ms"]["database_commit"]
+              print(f'| {phase["phase"]} | {phase["sql_mode"]} | {profile["database_statements"]} | {db_p95:.1f} | '
+                    f'{phase["ledger_visible_ms"]["p95"]:.1f} | {phase["ready_records_per_second"]:.2f} |')
           print(f'\n{report["verified_unique_events"]} unique records reconciled. Final offset lag: {report["reconciliation"]["total_offset_lag"]}.')
           PYTHON
       - name: Retain synthetic benchmark measurements

@@ -182,6 +182,27 @@ CREATE TABLE IF NOT EXISTS lake_publications(
 """
 
 
+EVENT_REGISTRATION_INSERTS = (
+    "INSERT INTO events(id,digest,payload,created) VALUES ",
+    "INSERT INTO samples(id,event_id,source,group_id,object_hash,event_time,status,error) VALUES ",
+    "INSERT INTO sample_policies(sample_id,feature_schema,usage,expires_at,reason,updated) VALUES ",
+    "INSERT INTO jobs(id,sample_id,state) VALUES ",
+    "INSERT INTO audit(action,entity,payload,created) VALUES ",
+)
+
+
+def event_registration_rows(item):
+    sid, event_id = item["sid"], item["event_id"]
+    created = now()
+    return (
+        (event_id, item["digest"], item["raw"], created),
+        (sid, event_id, item["source"], item["group_id"], item["object_hash"], item["event_time"], "PENDING", None),
+        (sid, item["feature_schema"], item["usage"], item["expires_at"], "ingestion", created),
+        ("j_" + sid, sid, "PENDING"),
+        ("ingest", sid, encode({"event_id": event_id}), created),
+    )
+
+
 class Loop:
     def __init__(self, root="runtime"):
         self.root = Path(root).resolve()
@@ -300,6 +321,18 @@ class Loop:
         item = self.validate_event(event)
         return dict(item, object_hash=self.put({"features": event["features"]}))
 
+    def insert_new_prepared(self, items, *, batch=False):
+        """Write new events after the caller has checked identity and contract under lock."""
+        if batch:
+            rows = zip(*(event_registration_rows(item) for item in items))
+            for prefix, table_rows in zip(EVENT_REGISTRATION_INSERTS, rows):
+                self.db.insert_values(prefix, table_rows)
+        else:
+            for item in items:
+                for prefix, row in zip(EVENT_REGISTRATION_INSERTS, event_registration_rows(item)):
+                    placeholders = "(" + ",".join("?" for _ in row) + ")"
+                    self.db.execute(prefix + placeholders, row)
+
     def save_prepared(self, prepared, event_locks_held=False):
         """Register prepared immutable objects inside the caller's write transaction."""
         from .contracts import require_registration
@@ -316,14 +349,7 @@ class Loop:
                     raise LoopError("event_id 已存在且内容不同")
             else:
                 require_registration(self,item["feature_schema"])
-                self.db.execute("INSERT INTO events VALUES(?,?,?,?)", (item["event_id"], item["digest"], item["raw"], now()))
-                self.db.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?)",
-                                (sid, item["event_id"], item["source"], item["group_id"], item["object_hash"],
-                                 item["event_time"], "PENDING", None))
-                self.db.execute("INSERT INTO sample_policies VALUES(?,?,?,?,?,?)",
-                                (sid, item["feature_schema"], item["usage"], item["expires_at"], "ingestion", now()))
-                self.db.execute("INSERT INTO jobs(id,sample_id,state) VALUES(?,?,?)", ("j_" + sid, sid, "PENDING"))
-                self.audit("ingest", sid, {"event_id": item["event_id"]})
+                self.insert_new_prepared([item])
             ids.append(sid)
         return ids
 
